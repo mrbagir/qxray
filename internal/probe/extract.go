@@ -1,0 +1,478 @@
+package probe
+
+import (
+	"cmp"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/mrbagir/qxray/internal/redact"
+)
+
+var (
+	entityIDExtractRe = regexp.MustCompile(`(?i)(?:order_?id|task_?id|entity_?id|payment_?id|job_?id)["':\s=]+([A-Za-z0-9_-]{4,32})`)
+	traceIDExtractRe  = regexp.MustCompile(`(?i)(?:trace_?id|correlation_?id|request_?id|process_?id)["':\s=]+([a-zA-Z0-9_-]{6,64})`)
+	uuidPatternRe     = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	digitsExtractRe   = regexp.MustCompile(`\d+`)
+)
+
+// EscapeSQLStr safely escapes string literals for ClickHouse/SQL WHERE clauses.
+func EscapeSQLStr(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	return strings.ReplaceAll(s, "'", "''")
+}
+
+// SplitGrepTerms normalizes BRE alternation (\|) and splits non-empty OR terms.
+func SplitGrepTerms(raw string) []string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	normalized := strings.ReplaceAll(s, `\|`, "|")
+	var terms []string
+	for _, part := range strings.Split(normalized, "|") {
+		if t := strings.TrimSpace(part); t != "" {
+			terms = append(terms, t)
+		}
+	}
+	if len(terms) == 0 {
+		return []string{s}
+	}
+	return terms
+}
+
+// CompileGrepMatcher compiles a case-insensitive regex/OR matcher for --grep
+// (supporting both | and \| alternation), falling back to substring match if invalid regex.
+func CompileGrepMatcher(raw string) func(string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	normalized := strings.ReplaceAll(s, `\|`, "|")
+	if re, err := regexp.Compile("(?i)" + normalized); err == nil {
+		return re.MatchString
+	}
+	lower := strings.ToLower(s)
+	return func(line string) bool {
+		return strings.Contains(strings.ToLower(line), lower)
+	}
+}
+
+// BuildSQLGrepClause builds a ClickHouse/SQL ILIKE predicate supporting | and \| alternation.
+func BuildSQLGrepClause(raw string) string {
+	terms := SplitGrepTerms(raw)
+	if len(terms) == 0 {
+		return ""
+	}
+	if len(terms) == 1 {
+		return fmt.Sprintf("log ILIKE '%%%s%%'", EscapeSQLStr(terms[0]))
+	}
+	parts := make([]string, len(terms))
+	for i, t := range terms {
+		parts[i] = fmt.Sprintf("log ILIKE '%%%s%%'", EscapeSQLStr(t))
+	}
+	return "(" + strings.Join(parts, " OR ") + ")"
+}
+
+func normalizeEntityInput(raw string) string {
+	s := strings.TrimSpace(raw)
+	if uuidPatternRe.MatchString(s) {
+		return s
+	}
+	return cmp.Or(digitsExtractRe.FindString(s), s)
+}
+
+func matchesQueryWhen(when string, rctx ResolvedContext) bool {
+	w := strings.ToLower(strings.TrimSpace(when))
+	switch w {
+	case "", "always":
+		return true
+	case "numeric":
+		_, err := strconv.ParseInt(strings.TrimSpace(rctx.ID), 10, 64)
+		return err == nil
+	case "uuid":
+		return uuidPatternRe.MatchString(strings.TrimSpace(rctx.RawInput)) || uuidPatternRe.MatchString(strings.TrimSpace(rctx.TraceID))
+	case "id":
+		return strings.TrimSpace(rctx.ID) != ""
+	case "raw_input", "input":
+		return strings.TrimSpace(rctx.RawInput) != ""
+	case "trace_id":
+		return strings.TrimSpace(rctx.TraceID) != ""
+	case "entity_type":
+		return strings.TrimSpace(rctx.EntityType) != ""
+	default:
+		if rctx.Vars != nil {
+			return strings.TrimSpace(rctx.Vars[w]) != ""
+		}
+		return false
+	}
+}
+
+func resolveQueryParams(paramNames []string, rctx ResolvedContext) []any {
+	args := make([]any, 0, len(paramNames))
+	for _, p := range paramNames {
+		key := strings.ToLower(strings.TrimSpace(p))
+		switch key {
+		case "id":
+			args = append(args, parseInt64OrStr(rctx.ID))
+		case "id_text":
+			args = append(args, rctx.ID)
+		case "raw_input", "input":
+			args = append(args, cmp.Or(strings.TrimSpace(rctx.RawInput), rctx.ID))
+		case "trace_id":
+			args = append(args, rctx.TraceID)
+		case "entity_type":
+			args = append(args, rctx.EntityType)
+		case "last_minutes":
+			args = append(args, rctx.LastWindowMinute)
+		default:
+			if rctx.Vars != nil {
+				if v, ok := rctx.Vars[key]; ok {
+					args = append(args, parseInt64OrStr(v))
+					continue
+				}
+			}
+			args = append(args, parseInt64OrStr(rctx.ID))
+		}
+	}
+	return args
+}
+
+func applyQueryExtracts(extract map[string]string, row map[string]any, rctx *ResolvedContext) {
+	if len(extract) == 0 || len(row) == 0 {
+		return
+	}
+	for varName, colName := range extract {
+		vKey := strings.ToLower(strings.TrimSpace(varName))
+		cKey := strings.TrimSpace(colName)
+		if vKey == "" || cKey == "" {
+			continue
+		}
+		val := nonNilStr(row[cKey])
+		if val == "" {
+			continue
+		}
+		switch vKey {
+		case "id":
+			rctx.ID = val
+		case "entity_type":
+			rctx.EntityType = val
+		case "trace_id":
+			rctx.TraceID = val
+		default:
+			if rctx.Vars == nil {
+				rctx.Vars = make(map[string]string)
+			}
+			rctx.Vars[vKey] = val
+		}
+	}
+}
+
+func buildCorrelationGrep(rctx ResolvedContext) string {
+	var terms []string
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v != "" && !slices.Contains(terms, v) {
+			terms = append(terms, v)
+		}
+	}
+	add(rctx.RawInput)
+	add(rctx.ID)
+	add(rctx.TraceID)
+	for _, k := range []string{"correlation_id", "external_id", "request_id", "process_id"} {
+		if rctx.Vars != nil {
+			add(rctx.Vars[k])
+		}
+	}
+	return strings.Join(terms, "|")
+}
+
+func parseInt64OrStr(s string) any {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) > 1 && trimmed[0] == '0' {
+		return trimmed
+	}
+	if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+		return n
+	}
+	return trimmed
+}
+
+func extractRowError(row map[string]any) string {
+	// Tier 1: flat error columns
+	for _, k := range []string{"error_message", "err_msg", "status_message", "error"} {
+		if s := nonNilStr(row[k]); s != "" {
+			return fmt.Sprintf("%s=%s", k, s)
+		}
+	}
+
+	// Tier 2: JSON response columns
+	respCols := make([]string, 0)
+	for k := range row {
+		if strings.Contains(strings.ToLower(k), "response") {
+			respCols = append(respCols, k)
+		}
+	}
+	slices.Sort(respCols)
+	for _, k := range respCols {
+		var obj map[string]any
+		switch x := row[k].(type) {
+		case map[string]any:
+			obj = x
+		case string:
+			if trimmed := strings.TrimSpace(x); strings.HasPrefix(trimmed, "{") {
+				_ = json.Unmarshal([]byte(trimmed), &obj)
+			}
+		}
+		if obj != nil {
+			if detail := extractJSONResponseError(obj, 0, false); detail != "" {
+				return fmt.Sprintf("%s: %s", k, detail)
+			}
+		}
+	}
+
+	// Tier 3: failure status description columns
+	failureTokens := []string{"fail", "error", "timeout", "timed out", "declined", "aborted", "reversal", "reversed"}
+	for _, k := range []string{"status_desc", "status_description", "state_desc", "step_desc"} {
+		s := nonNilStr(row[k])
+		if s == "" || len(s) > 80 {
+			continue
+		}
+		lower := strings.ToLower(s)
+		if !slices.ContainsFunc(failureTokens, func(tok string) bool { return strings.Contains(lower, tok) }) {
+			continue
+		}
+		if sc := nonNilStr(row["status_code"]); sc != "" {
+			return fmt.Sprintf("%s=%s (status_code=%s)", k, s, sc)
+		}
+		return fmt.Sprintf("%s=%s", k, s)
+	}
+	return ""
+}
+
+func extractJSONResponseError(obj map[string]any, depth int, inErrorObj bool) string {
+	lowerMap := make(map[string]any, len(obj))
+	for k, v := range obj {
+		lowerMap[strings.ToLower(k)] = v
+	}
+
+	firstField := func(candidates ...string) string {
+		for _, c := range candidates {
+			if s := jsonScalarStr(lowerMap[c]); s != "" {
+				return s
+			}
+		}
+		return ""
+	}
+
+	errCodeKeys := []string{"errorcode", "error_code", "err_code", "errcode"}
+	if inErrorObj {
+		errCodeKeys = append(errCodeKeys, "code")
+	}
+	errCode := firstField(errCodeKeys...)
+	respCode := firstField("responsecode", "response_code", "rc")
+	msg := firstField("responsemessage", "response_message", "errormessage", "error_message", "err_msg", "message", "msg", "description")
+
+	var errVal string
+	var errBoolTrue bool
+	if rawErr := lowerMap["error"]; rawErr != nil {
+		if b, ok := rawErr.(bool); ok {
+			errBoolTrue = b
+		} else if s := jsonScalarStr(rawErr); s != "" {
+			switch strings.ToLower(s) {
+			case "false", "null", "none", "ok", "<nil>":
+			default:
+				errVal = s
+			}
+		}
+	}
+
+	if !isSuccessCode(errCode) || !isSuccessCode(respCode) || errVal != "" || errBoolTrue {
+		var parts []string
+		if !isSuccessCode(errCode) {
+			parts = append(parts, "errorCode="+errCode)
+		}
+		if !isSuccessCode(respCode) {
+			parts = append(parts, "responseCode="+respCode)
+		}
+		if errVal != "" && errVal != msg {
+			parts = append(parts, "error="+errVal)
+		}
+		if msg != "" {
+			if len(msg) > 160 {
+				msg = msg[:160] + "..."
+			}
+			parts = append(parts, "message="+msg)
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, " ")
+		}
+		if errBoolTrue {
+			return "error=true"
+		}
+	}
+
+	if depth < 3 {
+		for _, k := range slices.Sorted(maps.Keys(obj)) {
+			if child, ok := obj[k].(map[string]any); ok {
+				if detail := extractJSONResponseError(child, depth+1, strings.ToLower(k) == "error"); detail != "" {
+					return detail
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func nonNilStr(v any) string {
+	if v == nil {
+		return ""
+	}
+	if s := strings.TrimSpace(fmt.Sprint(v)); s != "<nil>" {
+		return s
+	}
+	return ""
+}
+
+func jsonScalarStr(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case bool:
+		return strconv.FormatBool(x)
+	default:
+		return ""
+	}
+}
+
+func isSuccessCode(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "", "0", "00", "000", "0000", "200", "201", "202", "ok", "success":
+		return true
+	default:
+		return false
+	}
+}
+
+func filterAlertLogs(logs []LogEntry) []LogEntry {
+	out := make([]LogEntry, 0, len(logs))
+	for _, l := range logs {
+		switch strings.ToUpper(l.Level) {
+		case "ERROR", "WARN", "FATAL", "PANIC":
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func clusterLogs(logs []LogEntry) ([]map[string]any, []string, []string) {
+	counts := make(map[string]int)
+	samples := make(map[string]LogEntry)
+	idSet := make(map[string]struct{})
+	traceSet := make(map[string]struct{})
+
+	for _, l := range logs {
+		sig := redact.Text(cmp.Or(strings.TrimSpace(l.App), strings.TrimSpace(l.Pod), "unknown") + ": " + l.Message)
+		if len(sig) > 110 {
+			sig = sig[:110]
+		}
+		counts[sig]++
+		if _, ok := samples[sig]; !ok {
+			samples[sig] = l
+		}
+		if l.TraceID != "" {
+			traceSet[l.TraceID] = struct{}{}
+		}
+		combined := l.Message + " " + l.Raw
+		if m := entityIDExtractRe.FindStringSubmatch(combined); len(m) > 1 {
+			idSet[m[1]] = struct{}{}
+		}
+		if m := traceIDExtractRe.FindStringSubmatch(combined); len(m) > 1 {
+			traceSet[m[1]] = struct{}{}
+		}
+	}
+
+	sigs := slices.SortedFunc(maps.Keys(counts), func(a, b string) int {
+		if c := cmp.Compare(counts[b], counts[a]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	limit := min(len(sigs), 10)
+	clusters := make([]map[string]any, 0, limit)
+	for _, sig := range sigs[:limit] {
+		clusters = append(clusters, map[string]any{
+			"count":     counts[sig],
+			"signature": sig,
+			"app":       samples[sig].App,
+			"pod":       samples[sig].Pod,
+		})
+	}
+	return clusters, slices.Sorted(maps.Keys(idSet)), slices.Sorted(maps.Keys(traceSet))
+}
+
+// selectRelevantLogs prioritizes ERROR/WARN lines and API error/URL lines over routine INFO lines
+// while preserving original chronological order.
+func selectRelevantLogs(logs []LogEntry, maxCount int) []LogEntry {
+	if len(logs) <= maxCount {
+		return logs
+	}
+	pick := make([]bool, len(logs))
+	picked := 0
+	hotWords := []string{"responsecode", "errorcode", "http://", "https://", "timeout", "exception", "panic"}
+
+	for i, l := range logs {
+		if picked >= maxCount {
+			break
+		}
+		lvl := strings.ToUpper(l.Level)
+		lower := strings.ToLower(l.Message)
+		hot := lvl == "ERROR" || lvl == "WARN" || slices.ContainsFunc(hotWords, func(w string) bool { return strings.Contains(lower, w) })
+		if hot {
+			pick[i] = true
+			picked++
+			if i > 0 && !pick[i-1] && picked < maxCount {
+				pick[i-1] = true
+				picked++
+			}
+		}
+	}
+	for i := range logs {
+		if picked >= maxCount {
+			break
+		}
+		if !pick[i] {
+			pick[i] = true
+			picked++
+		}
+	}
+	out := make([]LogEntry, 0, picked)
+	for i, l := range logs {
+		if pick[i] {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func sanitizeID(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	out := cmp.Or(b.String(), "run")
+	return out[:min(len(out), 24)]
+}

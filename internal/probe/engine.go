@@ -1,0 +1,590 @@
+package probe
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"maps"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+)
+
+type Engine struct {
+	backend  InfraBackend
+	registry *Registry
+}
+
+func NewEngine(backend InfraBackend, registry *Registry) *Engine {
+	return &Engine{backend: backend, registry: registry}
+}
+
+// StageFilter restricts which probe stages run during Investigate.
+// An empty map means all configured stages are enabled.
+type StageFilter map[string]bool
+
+var stageAliases = map[string]string{
+	"lookup":    "lookup",
+	"db":        "db",
+	"workspace": "db",
+	"rabbit":    "rabbit",
+	"rabbitmq":  "rabbit",
+	"redis":     "redis",
+	"rundeck":   "rundeck",
+	"k8s":       "k8s",
+	"pods":      "k8s",
+	"logs":      "k8s",
+}
+
+// ParseStageFilter parses a comma-separated --only list into canonical stage names.
+func ParseStageFilter(raw string) (StageFilter, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	out := make(StageFilter)
+	for _, tok := range strings.Split(trimmed, ",") {
+		k := strings.ToLower(strings.TrimSpace(tok))
+		if k == "" {
+			continue
+		}
+		canon, ok := stageAliases[k]
+		if !ok {
+			return nil, fmt.Errorf("invalid --only stage %q: expected lookup, db, rabbit, redis, rundeck, or k8s", strings.TrimSpace(tok))
+		}
+		out[canon] = true
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func (f StageFilter) want(stage string) bool {
+	return len(f) == 0 || f[stage]
+}
+
+// Names returns the sorted canonical stage names enabled in the filter.
+func (f StageFilter) Names() []string {
+	if len(f) == 0 {
+		return nil
+	}
+	return slices.Sorted(maps.Keys(f))
+}
+
+// Investigate runs multi-stage diagnostics for an entity ID, reference, or identifier.
+func (e *Engine) Investigate(ctx context.Context, rawInput, workspaceHint string, previous bool, only StageFilter) *Report {
+	start := time.Now()
+	caps := e.backend.Capabilities()
+	rep := &Report{
+		RunID:     fmt.Sprintf("%s-%s", start.Format("20060102-150405"), sanitizeID(rawInput)),
+		Timestamp: start,
+		Mode:      "check",
+		Input:     rawInput,
+		Env:       e.backend.EnvName(),
+		Context: ResolvedContext{
+			ID:       normalizeEntityInput(rawInput),
+			RawInput: strings.TrimSpace(rawInput),
+		},
+	}
+
+	if !caps.Any() {
+		rep.Workspace = cmp.Or(strings.TrimSpace(workspaceHint), "generic")
+		rep.Gaps = append(rep.Gaps, Gap{
+			Probe:  "env.config",
+			Reason: "no_providers_configured",
+			Hint:   "No infrastructure providers are configured. Run 'qxray setup' (interactive) or 'qxray doctor' to check your .env / kubeconfig.",
+		})
+		finalizeReport(rep, e.backend.ProvidersUsed(), start)
+		return rep
+	}
+
+	// Stage 1: Declarative Lookup DB (from matched workspace or default preset) to extract entity_type/trace_id/vars
+	initialWS := e.registry.ResolveWorkspace(workspaceHint, rawInput, "", nil)
+	defPreset := e.registry.DefaultPreset()
+	lookupSource := initialWS
+	if lookupSource == nil {
+		lookupSource = defPreset
+	}
+	if only.want("lookup") && caps.DB && lookupSource != nil && len(lookupSource.Lookup) > 0 {
+		st, findings, timeline, gap := e.runLookupQueries(ctx, lookupSource.Name, lookupSource.Lookup, &rep.Context)
+		rep.Timeline = append(rep.Timeline, timeline...)
+		appendStage(nil, rep, st, findings, gap)
+	}
+
+	ws := e.registry.ResolveWorkspace(workspaceHint, rawInput, rep.Context.EntityType, rep.Context.Apps)
+	if ws == nil && defPreset != nil {
+		ws = defPreset
+	}
+	if ws != nil {
+		rep.Workspace = ws.Name
+	} else {
+		rep.Workspace = "generic"
+		rep.Gaps = append(rep.Gaps, Gap{
+			Probe:  "workspace.yaml",
+			Reason: "no_workspace_config",
+			Hint:   "No matching ./.qxray.yaml or ~/.config/qxray/workspaces/<name>.yaml found. Run 'qxray discover --format json' or 'qxray schema' to create one and verify with 'qxray validate <file>'.",
+		})
+	}
+
+	e.runParallelStages(ctx, rep, ws, caps, previous, only)
+	finalizeReport(rep, e.backend.ProvidersUsed(), start)
+	return rep
+}
+
+// Trace starts from a trace/request/correlation ID via broad log search, extracts entity IDs/apps, then runs configured probes.
+func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint string, lastMinutes int) *Report {
+	start := time.Now()
+	if lastMinutes <= 0 {
+		lastMinutes = 180
+	}
+	caps := e.backend.Capabilities()
+	rep := &Report{
+		RunID:     fmt.Sprintf("%s-trace-%s", start.Format("20060102-150405"), sanitizeID(traceID)),
+		Timestamp: start,
+		Mode:      "trace",
+		Input:     traceID,
+		Env:       e.backend.EnvName(),
+		Context:   ResolvedContext{TraceID: traceID, RawInput: traceID, LastWindowMinute: lastMinutes},
+	}
+
+	wsHint := e.registry.ResolveWorkspace(workspaceHint, "", "", nil)
+	targetNS, targets := wsHint.ResolveK8sTargets(e.backend.EnvName(), e.backend.Namespace())
+	var targetApps []string
+	for _, t := range targets {
+		if t.Deployment != "" {
+			targetApps = append(targetApps, t.Deployment)
+		}
+	}
+
+	logs, prov, err := e.backend.BroadLogSearch(ctx, targetNS, traceID, targetApps, lastMinutes, 80)
+	traceDur := time.Since(start)
+	if err != nil {
+		st, gap := failStage("0. Trace Logs", SeverityWarn, "Failed to trace identifier in logs: "+err.Error(), traceDur,
+			"log.trace", "unreachable", "Configure LOKI_URL, KIBANA_URL/ELASTIC_URL, HYPERDX_URL+HYPERDX_API_KEY, or Kubernetes access in .env and run 'qxray doctor'.")
+		appendStage(nil, rep, st, nil, gap)
+	} else {
+		appSet := make(map[string]struct{})
+		for _, l := range logs {
+			if l.App != "" {
+				appSet[l.App] = struct{}{}
+			}
+			if rep.Context.ID == "" {
+				if m := entityIDExtractRe.FindStringSubmatch(l.Message + " " + l.Raw); len(m) > 1 {
+					rep.Context.ID = m[1]
+				}
+			}
+		}
+		rep.Context.Apps = slices.Sorted(maps.Keys(appSet))
+		appendLogTimeline(rep, logs, len(logs))
+
+		status := SeverityOK
+		var gap *Gap
+		if len(logs) == 0 {
+			status = SeverityWarn
+			gap = &Gap{
+				Probe:  "log.trace",
+				Reason: "no_logs_found",
+				Hint:   fmt.Sprintf("No logs matched %q in the last %d minutes (try widening with --last 24h or --last 7d).", traceID, lastMinutes),
+			}
+		}
+		appendStage(nil, rep, StageResult{
+			Name:       "0. Trace Logs",
+			Status:     status,
+			Provider:   prov,
+			Summary:    fmt.Sprintf("%d log entries across %d app(s); extracted id=%q", len(logs), len(rep.Context.Apps), rep.Context.ID),
+			DurationMs: traceDur.Milliseconds(),
+			Data: map[string]any{
+				"apps":         rep.Context.Apps,
+				"sample_logs":  logs[:min(len(logs), 15)],
+				"matched_rows": len(logs),
+			},
+		}, nil, gap)
+		e.evaluateLogRules(rep, logs)
+	}
+
+	ws := e.registry.ResolveWorkspace(workspaceHint, rep.Context.ID, rep.Context.EntityType, rep.Context.Apps)
+	defPreset := e.registry.DefaultPreset()
+	if ws == nil {
+		ws = defPreset
+	}
+	if ws != nil && caps.DB && len(ws.Lookup) > 0 && rep.Context.ID != "" {
+		st, findings, timeline, gap := e.runLookupQueries(ctx, ws.Name, ws.Lookup, &rep.Context)
+		rep.Timeline = append(rep.Timeline, timeline...)
+		appendStage(nil, rep, st, findings, gap)
+		if refined := e.registry.ResolveWorkspace(workspaceHint, rep.Context.ID, rep.Context.EntityType, rep.Context.Apps); refined != nil {
+			ws = refined
+		}
+	}
+
+	rep.Workspace = "generic"
+	if ws != nil {
+		rep.Workspace = ws.Name
+	}
+	if rep.Context.ID != "" || ws != nil {
+		e.runParallelStages(ctx, rep, ws, caps, false, nil)
+	}
+
+	finalizeReport(rep, e.backend.ProvidersUsed(), start)
+	return rep
+}
+
+// Recent scans errors & anomalies in the last N minutes without needing an entity ID.
+// Log routing policy:
+//   - Targeted (-w <workspace>, ./.qxray.yaml, or --app): live Kubernetes pod logs FIRST.
+//   - General (no workspace & no --app): broad log search (Loki / HyperDX / Kibana / K8s).
+func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, appFilter, grep string, tailPerPod int, previous bool) *Report {
+	start := time.Now()
+	if lastMinutes <= 0 {
+		lastMinutes = 10
+	}
+	caps := e.backend.Capabilities()
+
+	ws := e.registry.ResolveWorkspace(workspaceHint, "", "", nil)
+	wsName := ""
+	if ws != nil {
+		wsName = ws.Name
+	}
+	grepStr := strings.TrimSpace(grep)
+	if tailPerPod <= 0 {
+		if grepStr != "" {
+			tailPerPod = 2000
+		} else {
+			tailPerPod = 120
+		}
+	}
+	inputLabel := fmt.Sprintf("last=%dm workspace=%s app=%s", lastMinutes, cmp.Or(wsName, "*"), cmp.Or(strings.TrimSpace(appFilter), "*"))
+	if grepStr != "" {
+		inputLabel += " grep=" + grepStr
+	}
+
+	rep := &Report{
+		RunID:     fmt.Sprintf("%s-recent-%dm", start.Format("20060102-150405"), lastMinutes),
+		Timestamp: start,
+		Mode:      "recent",
+		Input:     inputLabel,
+		Env:       e.backend.EnvName(),
+		Workspace: wsName,
+		Context:   ResolvedContext{LastWindowMinute: lastMinutes},
+	}
+
+	targetNS, targets := ws.ResolveK8sTargets(e.backend.EnvName(), e.backend.Namespace())
+	appName := strings.TrimSpace(appFilter)
+	if appName != "" {
+		rep.Context.Apps = []string{appName}
+		targets = []K8sTarget{{Deployment: appName}}
+	} else {
+		for _, t := range targets {
+			rep.Context.Apps = append(rep.Context.Apps, t.Deployment)
+		}
+	}
+
+	var mu sync.Mutex
+	g, gctx := errgroup.WithContext(ctx)
+
+	// 1. Recent Logs
+	g.Go(func() error {
+		stStart := time.Now()
+		var (
+			logs []LogEntry
+			prov string
+			err  error
+		)
+		if len(targets) > 0 {
+			logs, prov, err = e.backend.FetchTargetedLogs(gctx, targetNS, targets, grepStr, lastMinutes, tailPerPod, previous)
+		} else {
+			logs, prov, err = e.backend.BroadLogSearch(gctx, targetNS, grepStr, nil, lastMinutes, 100)
+		}
+
+		if err != nil {
+			st, gap := failStage("1. Recent Logs", SeverityWarn, "Failed to fetch recent logs: "+err.Error(), time.Since(stStart),
+				"recent.logs", "unreachable", "Configure LOKI_URL, KIBANA_URL/ELASTIC_URL, HYPERDX_URL+HYPERDX_API_KEY, or Kubernetes access in .env and run 'qxray doctor'.")
+			appendStage(&mu, rep, st, nil, gap)
+			return nil
+		}
+
+		matched := filterAlertLogs(logs)
+		if grepStr != "" {
+			matched = logs
+		}
+		clusters, ids, traces := clusterLogs(matched)
+
+		st := SeverityOK
+		var findings []Finding
+		if len(matched) > 0 {
+			st = SeverityWarn
+			if len(clusters) > 0 {
+				label := "error/warn log(s)"
+				if grepStr != "" {
+					label = fmt.Sprintf("matched log(s) (grep=%q)", grepStr)
+				}
+				findings = append(findings, Finding{
+					Severity: SeverityWarn,
+					Category: "RECENT_LOGS",
+					Message:  fmt.Sprintf("%d %s (of %d lines) in the last %dm; top cluster (%vx): %v", len(matched), label, len(logs), lastMinutes, clusters[0]["count"], clusters[0]["signature"]),
+				})
+			}
+		}
+		summaryText := fmt.Sprintf("%d error/warn (of %d total) in %d cluster(s) over the last %dm", len(matched), len(logs), len(clusters), lastMinutes)
+		if grepStr != "" {
+			summaryText = fmt.Sprintf("%d matched log(s) (grep=%q) in %d cluster(s) over the last %dm", len(matched), grepStr, len(clusters), lastMinutes)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		rep.Stages = append(rep.Stages, StageResult{
+			Name:       "1. Recent Logs",
+			Status:     st,
+			Provider:   prov,
+			Summary:    summaryText,
+			DurationMs: time.Since(stStart).Milliseconds(),
+			Data: map[string]any{
+				"clusters":            clusters,
+				"extracted_ids":       ids,
+				"extracted_trace_ids": traces,
+			},
+		})
+		rep.Findings = append(rep.Findings, findings...)
+		appendLogTimeline(rep, matched, 15)
+		e.evaluateLogRules(rep, matched)
+		return nil
+	})
+
+	// Fast-path: when --grep is active, focus strictly on log search.
+	if grepStr == "" {
+		if caps.DB && ws != nil && len(ws.RecentQueries) > 0 && appName == "" {
+			goStage(g, &mu, rep, func() (StageResult, []Finding, *Gap) {
+				return e.runWorkspaceQueries(gctx, ws.Name, fmt.Sprintf("2. Recent DB (%s)", ws.Name), "workspace_recent."+ws.Name, ws.RecentQueries, rep.Context)
+			})
+		}
+		if caps.K8s {
+			goStage(g, &mu, rep, func() (StageResult, []Finding, *Gap) {
+				var reqEnvs map[string][]string
+				if ws != nil {
+					reqEnvs = ws.K8s.RequiredEnvs
+				}
+				return e.runK8sHealthProbe(gctx, targetNS, rep.Context.Apps, reqEnvs)
+			})
+		}
+		if caps.RabbitMQ {
+			goStage(g, &mu, rep, func() (StageResult, []Finding, *Gap) {
+				qFilters := rep.Context.Apps
+				if ws != nil && len(ws.RabbitMQQueues) > 0 {
+					qFilters = ws.RabbitMQQueues
+				}
+				return e.runRabbitProbe(gctx, qFilters)
+			})
+		}
+	}
+
+	_ = g.Wait()
+	sortStages(rep.Stages)
+	finalizeReport(rep, e.backend.ProvidersUsed(), start)
+	return rep
+}
+
+func (e *Engine) runParallelStages(ctx context.Context, rep *Report, ws *WorkspaceSpec, caps Capabilities, previous bool, only StageFilter) {
+	var mu sync.Mutex
+	g, gctx := errgroup.WithContext(ctx)
+
+	// Stage 2: Declarative Workspace YAML Queries
+	if only.want("db") && caps.DB && ws != nil && len(ws.Queries) > 0 {
+		goStage(g, &mu, rep, func() (StageResult, []Finding, *Gap) {
+			return e.runWorkspaceQueries(gctx, ws.Name, fmt.Sprintf("2. Workspace DB (%s)", ws.Name), "workspace."+ws.Name, ws.Queries, rep.Context)
+		})
+	}
+
+	var queueFilters, redisPrefixes []string
+	var rundeckFilter string
+	if ws != nil {
+		queueFilters = ws.RabbitMQQueues
+		rundeckFilter = ws.RundeckFilter
+		redisPrefixes = ws.RedisPrefixes
+	}
+
+	// Stages 3-5: Only run configured providers (zero-noise)
+	if only.want("rabbit") && caps.RabbitMQ {
+		goStage(g, &mu, rep, func() (StageResult, []Finding, *Gap) { return e.runRabbitProbe(gctx, queueFilters) })
+	}
+	if only.want("redis") && caps.Redis {
+		goStage(g, &mu, rep, func() (StageResult, []Finding, *Gap) { return e.runRedisProbe(gctx, redisPrefixes) })
+	}
+	if only.want("rundeck") && caps.Rundeck && strings.TrimSpace(rundeckFilter) != "" {
+		goStage(g, &mu, rep, func() (StageResult, []Finding, *Gap) { return e.runRundeckProbe(gctx, rundeckFilter) })
+	}
+
+	// Stage 6: Kubernetes Pods/Deployments & Auto-Correlated Logs
+	if only.want("k8s") && (caps.K8s || caps.Logs) {
+		g.Go(func() error {
+			stStart := time.Now()
+			targetNS, targets := ws.ResolveK8sTargets(e.backend.EnvName(), e.backend.Namespace())
+			deployFilters := make([]string, 0, len(targets))
+			for _, t := range targets {
+				deployFilters = append(deployFilters, t.Deployment)
+			}
+			if len(deployFilters) == 0 && len(rep.Context.Apps) > 0 {
+				deployFilters = rep.Context.Apps
+			}
+
+			var (
+				st       StageResult
+				findings []Finding
+				gap      *Gap
+			)
+			if caps.K8s {
+				var reqEnvs map[string][]string
+				if ws != nil {
+					reqEnvs = ws.K8s.RequiredEnvs
+				}
+				st, findings, gap = e.runK8sHealthProbe(gctx, targetNS, deployFilters, reqEnvs)
+			} else {
+				st = StageResult{Name: "6. Kubernetes & Logs", Status: SeverityOK, Provider: "logs", Summary: "Log correlation check"}
+			}
+
+			var logEntries []LogEntry
+			logLimit := 15
+			corrPattern := buildCorrelationGrep(rep.Context)
+			if rep.Mode == "check" && corrPattern != "" {
+				if len(targets) > 0 {
+					entries, prov, lErr := e.backend.FetchTargetedLogs(gctx, targetNS, targets, corrPattern, 60, 500, previous)
+					if lErr == nil {
+						logEntries = entries
+					}
+					if len(logEntries) == 0 && lErr == nil && prov == "direct:k8s-logs" {
+						if entries, _, lErr := e.backend.FetchTargetedLogs(gctx, targetNS, targets, "", 60, 150, previous); lErr == nil {
+							logEntries = filterAlertLogs(entries)
+							logLimit = 8
+						}
+					}
+				} else if caps.Logs {
+					if entries, prov, lErr := e.backend.BroadLogSearch(gctx, targetNS, corrPattern, deployFilters, 180, 40); lErr == nil {
+						logEntries = entries
+						if !caps.K8s && prov != "" {
+							st.Provider = prov
+							st.Summary = fmt.Sprintf("%d correlated log entries", len(entries))
+						}
+					}
+				}
+			}
+			st.DurationMs = time.Since(stStart).Milliseconds()
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(logEntries) > 0 {
+				if st.Data == nil {
+					st.Data = map[string]any{}
+				}
+				selected := selectRelevantLogs(logEntries, logLimit)
+				st.Data["matched_logs"] = selected
+				appendLogTimeline(rep, selected, len(selected))
+				e.evaluateLogRules(rep, logEntries)
+			}
+			appendStage(nil, rep, st, findings, gap)
+			return nil
+		})
+	}
+
+	_ = g.Wait()
+	sortStages(rep.Stages)
+}
+
+func (e *Engine) evaluateLogRules(rep *Report, logs []LogEntry) {
+	if len(logs) == 0 || e.registry == nil {
+		return
+	}
+	matched := make(map[string]bool)
+	for _, rule := range e.registry.Rules {
+		if rule.MatchLogRegex == "" || matched[rule.ID] {
+			continue
+		}
+		re := rule.compiledRe
+		if re == nil {
+			var err error
+			if re, err = regexp.Compile(rule.MatchLogRegex); err != nil {
+				continue
+			}
+		}
+		for _, l := range logs {
+			if re.MatchString(l.Message) || re.MatchString(l.Raw) {
+				matched[rule.ID] = true
+				msg := rule.Message
+				if rule.Hint != "" {
+					msg += " Hint: " + rule.Hint
+				}
+				rep.Findings = append(rep.Findings, Finding{Severity: rule.Severity, Category: rule.Category, Message: msg})
+				break
+			}
+		}
+	}
+}
+
+func finalizeReport(rep *Report, providers []string, start time.Time) {
+	slices.Sort(providers)
+	rep.ProvidersUsed = providers
+	rep.DurationMs = time.Since(start).Milliseconds()
+
+	critCount, warnCount := 0, 0
+	var critMsg, warnMsg string
+	for _, f := range rep.Findings {
+		switch f.Severity {
+		case SeverityCrit:
+			critCount++
+			critMsg = cmp.Or(critMsg, f.Message)
+		case SeverityWarn:
+			warnCount++
+			warnMsg = cmp.Or(warnMsg, f.Message)
+		}
+	}
+
+	switch {
+	case critCount > 0:
+		rep.Verdict = Verdict{Status: "CRITICAL", Summary: fmt.Sprintf("%d critical finding(s): %s", critCount, critMsg)}
+	case warnCount > 0:
+		rep.Verdict = Verdict{Status: "WARNING", Summary: fmt.Sprintf("%d warning(s): %s", warnCount, warnMsg)}
+	case len(rep.ProvidersUsed) == 0 && (len(rep.Gaps) > 0 || len(rep.Stages) == 0):
+		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: "No infrastructure providers were reachable; check 'gaps' and run 'qxray doctor'."}
+	case rep.Mode == "trace" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_logs_found" }) && rep.Context.ID == "":
+		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: fmt.Sprintf("No logs matched this trace identifier in the last %d minutes (try --last 24h or --last 7d).", cmp.Or(rep.Context.LastWindowMinute, 180))}
+	default:
+		rep.Verdict = Verdict{Status: "HEALTHY", Summary: "No critical anomalies detected across executed probes."}
+	}
+}
+
+func goStage(g *errgroup.Group, mu *sync.Mutex, rep *Report, fn func() (StageResult, []Finding, *Gap)) {
+	g.Go(func() error {
+		st, findings, gap := fn()
+		appendStage(mu, rep, st, findings, gap)
+		return nil
+	})
+}
+
+func appendStage(mu *sync.Mutex, rep *Report, st StageResult, findings []Finding, gap *Gap) {
+	if mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	rep.Stages = append(rep.Stages, st)
+	rep.Findings = append(rep.Findings, findings...)
+	if gap != nil {
+		rep.Gaps = append(rep.Gaps, *gap)
+	}
+}
+
+func appendLogTimeline(rep *Report, logs []LogEntry, limit int) {
+	for _, l := range logs[:min(len(logs), limit)] {
+		rep.Timeline = append(rep.Timeline, TimelineEvent{
+			Timestamp: l.Timestamp,
+			Source:    cmp.Or(strings.TrimSpace(l.App), strings.TrimSpace(l.Pod), "log"),
+			Level:     l.Level,
+			Event:     l.Message,
+		})
+	}
+}
+
+func sortStages(stages []StageResult) {
+	slices.SortFunc(stages, func(a, b StageResult) int { return cmp.Compare(a.Name, b.Name) })
+}

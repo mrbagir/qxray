@@ -1,0 +1,56 @@
+rules:
+  - id: upstream_timeout
+    category: NETWORK
+    severity: CRIT
+    match_log_regex: "(?i)(context deadline exceeded|i/o timeout|gateway timeout|HTTP 504|ETIMEDOUT)"
+    message: "Upstream or downstream request timeout detected."
+    hint: "Check target service latency, ingress/client timeouts, and downstream availability."
+
+  - id: connection_refused_or_dns
+    category: NETWORK
+    severity: CRIT
+    match_log_regex: "(?i)(connect:\\s*connection refused|dial tcp .* connection refused|no such host|ECONNREFUSED|network is unreachable)"
+    message: "Failed to connect to a downstream endpoint (connection refused or DNS failure)."
+    hint: "Verify service endpoint URL/port environment variables and target pod health."
+
+  - id: connection_reset_or_eof
+    category: NETWORK
+    severity: CRIT
+    match_log_regex: "(?i)(unexpected EOF|ECONNRESET|connection reset by peer|TLS handshake timeout|broken pipe)"
+    message: "Connection between services dropped unexpectedly (EOF / ECONNRESET / TLS timeout)."
+    hint: "Check target pod restarts, ingress/gRPC keepalive settings, and resource limits."
+
+  - id: auth_failure
+    category: AUTH
+    severity: WARN
+    match_log_regex: "(?i)(401 Unauthorized|403 Forbidden|invalid token|signature.*invalid|jwt expired)"
+    message: "Authentication or authorization failure detected in logs."
+    hint: "Verify active credentials, signing keys, token expiration, and RBAC permissions."
+
+  - id: json_parse_error
+    category: PAYLOAD
+    severity: CRIT
+    match_log_regex: "(?i)(unexpected end of JSON input|cannot unmarshal|invalid character .* looking for|SyntaxError: Unexpected token)"
+    message: "Failed to parse JSON payload from an upstream or downstream service."
+    hint: "Inspect raw response bodies (the upstream may have returned empty body or an HTML error page)."
+
+  - id: database_error
+    category: DATABASE
+    severity: CRIT
+    match_log_regex: "(?i)(SQLSTATE|relation .* does not exist|column .* does not exist|Unknown column|Table .* doesn't exist|too many clients|too many connections|deadlock detected|Lock wait timeout)"
+    message: "Database error detected (schema mismatch, deadlock, or connection pool exhaustion)."
+    hint: "Verify DB migrations match the running application version and check active connection pool usage."
+
+  - id: downstream_rejection
+    category: DOWNSTREAM
+    severity: CRIT
+    match_log_regex: "(?i)(rpc error: code = (?:Internal|FailedPrecondition|Unavailable)|\"error_?code\"\\s*:\\s*\"(?:[A-Za-z]|[1-9])[^\"]*\"|\"status\"\\s*:\\s*5[0-9]{2})"
+    message: "Downstream service returned a server error or business rejection."
+    hint: "Inspect response error codes, request payloads, and correlated timeline entries."
+
+  - id: runtime_crash_or_oom
+    category: RUNTIME
+    severity: CRIT
+    match_log_regex: "(?i)(runtime error:|panic:|fatal error:|OutOfMemoryError|OOMKilled|ENOMEM|SIGSEGV)"
+    message: "Application panic, fatal crash, or out-of-memory condition detected."
+    hint: "Inspect stack traces in pod logs (including --previous) and check container memory limits."

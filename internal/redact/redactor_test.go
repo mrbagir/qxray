@@ -1,0 +1,43 @@
+package redact
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestText(t *testing.T) {
+	cases := []struct {
+		name   string
+		in     string
+		forbid string
+		want   string
+	}{
+		{name: "jwt_token", in: `auth="eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"`, forbid: "eyJhbGciOiJIUzI1NiJ9", want: "<JWT_REDACTED>"},
+		{name: "truncated_jwt_token", in: `failed to verify token 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE3OTcyMjUwMzksImlhdCI6MTc5NzIyMzIzOQ...`, forbid: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", want: "<JWT_REDACTED>"},
+		{name: "bearer_token", in: "Authorization: Bearer supersecretvalue123456", forbid: "supersecretvalue123456", want: "<TOKEN_REDACTED>"},
+		{name: "postgres_dsn", in: "postgres://admin:MyS3cr3t!Pass@10.0.0.1:5432/appdb", forbid: "MyS3cr3t!Pass", want: "postgres://admin:<REDACTED>@10.0.0.1:5432/appdb"},
+		{name: "mysql_url", in: "mysql://admin:MySQLPass99!@10.0.0.2:3306/orders", forbid: "MySQLPass99!", want: "mysql://admin:<REDACTED>@10.0.0.2:3306/orders"},
+		{name: "mysql_tcp_dsn", in: "appuser:TcpPass88!@tcp(10.0.0.2:3306)/orders?parseTime=true", forbid: "TcpPass88!", want: "appuser:<REDACTED>@tcp(10.0.0.2:3306)/orders?parseTime=true"},
+		{name: "kv_password", in: `{"password":"secretValue99","user":"alice"}`, forbid: "secretValue99", want: "<REDACTED>"},
+		{name: "kv_auth_p", in: "request with auth_u: svcuser and auth_p: S3cr3tPass123, compass: north", forbid: "S3cr3tPass123", want: "request with auth_u: svcuser and auth_p: <REDACTED>, compass: north"},
+		{name: "x_api_key", in: `{"x-api-key":"SUPER_XAPI_KEY_9999"}`, forbid: "SUPER_XAPI_KEY_9999", want: "<REDACTED>"},
+		{name: "cookie_header", in: "Cookie: session_id=SECRET_COOKIE_8888; JSESSIONID=SECRET_JSESS_7777", forbid: "SECRET_COOKIE_8888", want: "Cookie: <COOKIE_REDACTED>"},
+		{name: "client_secret", in: "client_secret=CLIENT_SEC_6666", forbid: "CLIENT_SEC_6666", want: "client_secret=<REDACTED>"},
+		{name: "bare_token_and_pass", in: "token=PLAIN_TOK_5555 pass=SHORT_PASS_4444", forbid: "PLAIN_TOK_5555", want: "token=<REDACTED> pass=<REDACTED>"},
+		{name: "curl_basic_auth", in: "curl -u myuser:MyCurlPass3333 https://api.example.local/pay", forbid: "MyCurlPass3333", want: "curl -u myuser:<REDACTED> https://api.example.local/pay"},
+		{name: "https_url_creds", in: "https://user:UrlPass2222@api.example.com/v1/pay", forbid: "UrlPass2222", want: "https://user:<REDACTED>@api.example.com/v1/pay"},
+		{name: "safe_words_not_redacted", in: "compass: north, bypass=true", forbid: "<REDACTED>", want: "compass: north, bypass=true"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := Text(tc.in)
+			if strings.Contains(out, tc.forbid) {
+				t.Fatalf("redacted output still contains secret %q: %s", tc.forbid, out)
+			}
+			if !strings.Contains(out, tc.want) {
+				t.Fatalf("expected %q in output, got %s", tc.want, out)
+			}
+		})
+	}
+}

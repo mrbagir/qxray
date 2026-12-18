@@ -1,0 +1,258 @@
+package probe
+
+import (
+	"cmp"
+	"context"
+	"regexp"
+	"time"
+)
+
+type Severity string
+
+const (
+	SeverityCrit Severity = "CRIT"
+	SeverityWarn Severity = "WARN"
+	SeverityOK   Severity = "OK"
+	SeverityInfo Severity = "INFO"
+)
+
+// Capabilities reports which infrastructure providers are configured for the active environment.
+type Capabilities struct {
+	DB       bool
+	Redis    bool
+	RabbitMQ bool
+	Rundeck  bool
+	K8s      bool
+	Logs     bool
+}
+
+// Any reports whether at least one provider is configured.
+func (c Capabilities) Any() bool {
+	return c.DB || c.Redis || c.RabbitMQ || c.Rundeck || c.K8s || c.Logs
+}
+
+// InfraBackend decouples the probe engine from concrete provider clients.
+type InfraBackend interface {
+	EnvName() string
+	Namespace() string
+	Capabilities() Capabilities
+	ProvidersUsed() []string
+	QueryDB(ctx context.Context, dbAlias, sqlText string, args ...any) (*QueryResult, error)
+	CheckRedis(ctx context.Context, pattern string) (connected bool, keys []string, providerName string, err error)
+	CheckRabbitMQ(ctx context.Context, filters []string) ([]RabbitQueueInfo, error)
+	CheckRundeck(ctx context.Context, wildcard string) ([]RundeckJobInfo, []RundeckExecInfo, error)
+	CheckK8s(ctx context.Context, ns string, nameFilters []string, reqEnvs map[string][]string) ([]K8sDeployInfo, []K8sPodInfo, error)
+	FetchTargetedLogs(ctx context.Context, ns string, targets []K8sTarget, grep string, minutes, tailPerPod int, previous bool) ([]LogEntry, string, error)
+	BroadLogSearch(ctx context.Context, ns, textQuery string, apps []string, minutes, limit int) ([]LogEntry, string, error)
+}
+
+type RabbitQueueInfo struct {
+	Name            string `json:"name"`
+	Consumers       int    `json:"consumers"`
+	MessagesReady   int    `json:"messages_ready"`
+	MessagesUnacked int    `json:"messages_unacked"`
+}
+
+type RundeckJobInfo struct {
+	Name            string `json:"name"`
+	Project         string `json:"project"`
+	Scheduled       bool   `json:"scheduled"`
+	ScheduleEnabled bool   `json:"schedule_enabled"`
+	Enabled         bool   `json:"enabled"`
+}
+
+type RundeckExecInfo struct {
+	ID      int    `json:"id"`
+	Status  string `json:"status"`
+	Project string `json:"project"`
+}
+
+type K8sDeployInfo struct {
+	Name        string            `json:"name"`
+	Desired     int               `json:"desired"`
+	Ready       int               `json:"ready"`
+	MissingEnvs []string          `json:"missing_envs,omitempty"`
+	EnvValues   map[string]string `json:"env_values,omitempty"`
+}
+
+type K8sPodInfo struct {
+	Name       string   `json:"name"`
+	Phase      string   `json:"phase"`
+	Ready      bool     `json:"ready"`
+	Restarts   int      `json:"restarts"`
+	GitCommit  string   `json:"git_commit,omitempty"`
+	Containers []string `json:"-"`
+}
+
+// Report is the unified Evidence Bundle produced for CLI, AI output, and local history.
+type Report struct {
+	RunID         string          `json:"run_id"`
+	Timestamp     time.Time       `json:"timestamp"`
+	Mode          string          `json:"mode"` // check | trace | recent
+	Input         string          `json:"input"`
+	Env           string          `json:"env"`
+	Workspace     string          `json:"workspace,omitempty"`
+	ProvidersUsed []string        `json:"providers_used"`
+	Context       ResolvedContext `json:"context"`
+	Verdict       Verdict         `json:"verdict"`
+	Findings      []Finding       `json:"findings"`
+	Timeline      []TimelineEvent `json:"timeline,omitempty"`
+	Stages        []StageResult   `json:"stages"`
+	Gaps          []Gap           `json:"gaps,omitempty"`
+	DurationMs    int64           `json:"duration_ms"`
+}
+
+// ResolvedContext holds extracted correlation identifiers shared across all probes.
+type ResolvedContext struct {
+	ID               string            `json:"id,omitempty"`
+	RawInput         string            `json:"raw_input,omitempty"`
+	EntityType       string            `json:"entity_type,omitempty"`
+	TraceID          string            `json:"trace_id,omitempty"`
+	Vars             map[string]string `json:"vars,omitempty"`
+	Apps             []string          `json:"apps,omitempty"`
+	LastWindowMinute int               `json:"last_window_minutes,omitempty"`
+}
+
+type Verdict struct {
+	Status  string `json:"status"` // CRITICAL | WARNING | HEALTHY | INCOMPLETE
+	Summary string `json:"summary"`
+}
+
+type Finding struct {
+	Severity Severity `json:"severity"`
+	Category string   `json:"category"`
+	Message  string   `json:"message"`
+}
+
+type TimelineEvent struct {
+	Timestamp string `json:"ts"`
+	Source    string `json:"source"`
+	Level     string `json:"level,omitempty"`
+	Event     string `json:"event"`
+}
+
+type StageResult struct {
+	Name       string         `json:"name"`
+	Status     Severity       `json:"status"`
+	Provider   string         `json:"provider"`
+	Summary    string         `json:"summary"`
+	Data       map[string]any `json:"data,omitempty"`
+	DurationMs int64          `json:"duration_ms"`
+}
+
+// Gap explicitly tells humans and AI agents what could not be verified and how to complete it.
+type Gap struct {
+	Probe  string `json:"probe"`
+	Reason string `json:"reason"`
+	Hint   string `json:"hint"`
+}
+
+type QueryResult struct {
+	Columns  []string         `json:"columns"`
+	Rows     []map[string]any `json:"rows"`
+	RowCount int              `json:"row_count"`
+	Provider string           `json:"provider"`
+}
+
+type LogEntry struct {
+	Timestamp string `json:"ts"`
+	Namespace string `json:"namespace,omitempty"`
+	App       string `json:"app,omitempty"`
+	Pod       string `json:"pod,omitempty"`
+	TraceID   string `json:"trace_id,omitempty"`
+	Level     string `json:"level,omitempty"`
+	Message   string `json:"message"`
+	Raw       string `json:"raw,omitempty"`
+}
+
+type DoctorCheck struct {
+	Tier       int    `json:"tier"`
+	Name       string `json:"name"`
+	Configured bool   `json:"configured"`
+	Reachable  bool   `json:"reachable"`
+	Detail     string `json:"detail"`
+	LatencyMs  int64  `json:"latency_ms"`
+}
+
+// WorkspaceSpec defines a declarative YAML workspace or reusable preset.
+type WorkspaceSpec struct {
+	Name           string             `yaml:"name" json:"name"`
+	Description    string             `yaml:"description,omitempty" json:"description,omitempty"`
+	Extends        string             `yaml:"extends,omitempty" json:"extends,omitempty"`
+	Default        bool               `yaml:"default,omitempty" json:"default,omitempty"`
+	SourcePath     string             `yaml:"-" json:"source_path,omitempty"`
+	Match          WorkspaceMatch     `yaml:"match,omitempty" json:"match,omitempty"`
+	Lookup         []YAMLQuery        `yaml:"lookup,omitempty" json:"lookup,omitempty"`
+	Queries        []YAMLQuery        `yaml:"queries,omitempty" json:"queries,omitempty"`
+	RecentQueries  []YAMLQuery        `yaml:"recent_queries,omitempty" json:"recent_queries,omitempty"`
+	K8s            WorkspaceK8sConfig `yaml:"k8s,omitempty" json:"k8s,omitempty"`
+	RabbitMQQueues []string           `yaml:"rabbitmq_queues,omitempty" json:"rabbitmq_queues,omitempty"`
+	RundeckFilter  string             `yaml:"rundeck_filter,omitempty" json:"rundeck_filter,omitempty"`
+	RedisPrefixes  []string           `yaml:"redis_prefixes,omitempty" json:"redis_prefixes,omitempty"`
+}
+
+type WorkspaceMatch struct {
+	EntityTypes []string `yaml:"entity_types,omitempty" json:"entity_types,omitempty"`
+	Prefixes    []string `yaml:"prefixes,omitempty" json:"prefixes,omitempty"`
+	Apps        []string `yaml:"apps,omitempty" json:"apps,omitempty"`
+}
+
+type YAMLQuery struct {
+	ID          string            `yaml:"id" json:"id"`
+	DB          string            `yaml:"db,omitempty" json:"db,omitempty"`
+	SQL         string            `yaml:"sql" json:"sql"`
+	Params      []string          `yaml:"params,omitempty" json:"params,omitempty"`
+	When        string            `yaml:"when,omitempty" json:"when,omitempty"`
+	Extract     map[string]string `yaml:"extract,omitempty" json:"extract,omitempty"`
+	Description string            `yaml:"description,omitempty" json:"description,omitempty"`
+}
+
+// WorkspaceK8sConfig configures Kubernetes/OpenShift deployments and containers per environment.
+type WorkspaceK8sConfig struct {
+	Deployments  []string                   `yaml:"deployments,omitempty" json:"deployments,omitempty"`
+	RequiredEnvs map[string][]string        `yaml:"required_envs,omitempty" json:"required_envs,omitempty"`
+	Environments map[string]WorkspaceK8sEnv `yaml:"environments,omitempty" json:"environments,omitempty"`
+}
+
+type WorkspaceK8sEnv struct {
+	Namespace string      `yaml:"namespace,omitempty" json:"namespace,omitempty"`
+	Targets   []K8sTarget `yaml:"targets,omitempty" json:"targets,omitempty"`
+}
+
+type K8sTarget struct {
+	Deployment string `yaml:"deployment" json:"deployment"`
+	Container  string `yaml:"container,omitempty" json:"container,omitempty"`
+	Previous   bool   `yaml:"previous,omitempty" json:"previous,omitempty"`
+}
+
+// ResolveK8sTargets returns the namespace and deployment/container list for a given environment.
+func (w *WorkspaceSpec) ResolveK8sTargets(env, defaultNS string) (string, []K8sTarget) {
+	if w == nil {
+		return defaultNS, nil
+	}
+	if envCfg, ok := w.K8s.Environments[env]; ok && len(envCfg.Targets) > 0 {
+		return cmp.Or(envCfg.Namespace, defaultNS), envCfg.Targets
+	}
+	targets := make([]K8sTarget, 0, len(w.K8s.Deployments))
+	for _, d := range w.K8s.Deployments {
+		if d != "" {
+			targets = append(targets, K8sTarget{Deployment: d})
+		}
+	}
+	return defaultNS, targets
+}
+
+// RuleFile defines declarative incident signatures evaluated against collected evidence & logs.
+type RuleFile struct {
+	Rules []IncidentRule `yaml:"rules" json:"rules"`
+}
+
+type IncidentRule struct {
+	ID            string   `yaml:"id" json:"id"`
+	Category      string   `yaml:"category" json:"category"`
+	Severity      Severity `yaml:"severity" json:"severity"`
+	MatchLogRegex string   `yaml:"match_log_regex,omitempty" json:"match_log_regex,omitempty"`
+	Message       string   `yaml:"message" json:"message"`
+	Hint          string   `yaml:"hint,omitempty" json:"hint,omitempty"`
+	compiledRe    *regexp.Regexp
+}

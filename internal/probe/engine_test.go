@@ -1,0 +1,404 @@
+package probe
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+)
+
+type fakeBackend struct {
+	mu             sync.Mutex
+	env            string
+	ns             string
+	caps           Capabilities
+	targetedCalls  int
+	broadCalls     int
+	lastTargets    []K8sTarget
+	lastGrep       string
+	lastTailPerPod int
+	lastPrevious   bool
+	lastBroadQuery string
+	querySQLs      []string
+	redisPatterns  []string
+	rundeckCalls   int
+	queryHandler   func(dbAlias, sqlText string, args ...any) (*QueryResult, error)
+	logs           []LogEntry
+	deploys        []K8sDeployInfo
+	pods           []K8sPodInfo
+	used           []string
+}
+
+func (f *fakeBackend) EnvName() string            { return f.env }
+func (f *fakeBackend) Namespace() string          { return f.ns }
+func (f *fakeBackend) Capabilities() Capabilities { return f.caps }
+func (f *fakeBackend) ProvidersUsed() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.used)
+}
+func (f *fakeBackend) record(p string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !slices.Contains(f.used, p) {
+		f.used = append(f.used, p)
+	}
+}
+func (f *fakeBackend) QueryDB(_ context.Context, dbAlias, sqlText string, args ...any) (*QueryResult, error) {
+	f.mu.Lock()
+	f.querySQLs = append(f.querySQLs, dbAlias+":"+sqlText)
+	f.mu.Unlock()
+	f.record("direct:postgres")
+	if f.queryHandler != nil {
+		return f.queryHandler(dbAlias, sqlText, args...)
+	}
+	return &QueryResult{RowCount: 0, Provider: "direct:postgres:" + dbAlias}, nil
+}
+func (f *fakeBackend) CheckRedis(_ context.Context, pattern string) (bool, []string, string, error) {
+	f.mu.Lock()
+	f.redisPatterns = append(f.redisPatterns, pattern)
+	f.mu.Unlock()
+	f.record("direct:redis")
+	return true, []string{"key:" + pattern}, "direct:redis", nil
+}
+func (f *fakeBackend) CheckRabbitMQ(_ context.Context, _ []string) ([]RabbitQueueInfo, error) {
+	f.record("direct:rabbitmq")
+	return []RabbitQueueInfo{{Name: "orders.retry", Consumers: 0, MessagesReady: 4}}, nil
+}
+func (f *fakeBackend) CheckRundeck(_ context.Context, _ string) ([]RundeckJobInfo, []RundeckExecInfo, error) {
+	f.mu.Lock()
+	f.rundeckCalls++
+	f.mu.Unlock()
+	f.record("direct:rundeck")
+	return nil, nil, nil
+}
+func (f *fakeBackend) CheckK8s(_ context.Context, _ string, _ []string, _ map[string][]string) ([]K8sDeployInfo, []K8sPodInfo, error) {
+	f.record("direct:k8s")
+	if len(f.deploys) > 0 || len(f.pods) > 0 {
+		return f.deploys, f.pods, nil
+	}
+	return []K8sDeployInfo{{Name: "order-api", Desired: 1, Ready: 1}}, []K8sPodInfo{{Name: "order-api-1", Phase: "Running", Ready: true}}, nil
+}
+func (f *fakeBackend) FetchTargetedLogs(_ context.Context, _ string, targets []K8sTarget, grep string, _, tailPerPod int, previous bool) ([]LogEntry, string, error) {
+	f.mu.Lock()
+	f.targetedCalls++
+	f.lastTargets = targets
+	f.lastGrep = grep
+	f.lastTailPerPod = tailPerPod
+	f.lastPrevious = previous
+	f.mu.Unlock()
+	f.record("direct:k8s-logs")
+	return f.logs, "direct:k8s-logs", nil
+}
+func (f *fakeBackend) BroadLogSearch(_ context.Context, _, textQuery string, _ []string, _, _ int) ([]LogEntry, string, error) {
+	f.mu.Lock()
+	f.broadCalls++
+	f.lastBroadQuery = textQuery
+	f.mu.Unlock()
+	f.record("loki:logs")
+	return f.logs, "loki:logs", nil
+}
+
+func TestRegistryExtendsPresetsAndDefaultPreset(t *testing.T) {
+	cfgDir := t.TempDir()
+	presetsDir := filepath.Join(cfgDir, "presets")
+	wsDir := filepath.Join(cfgDir, "workspaces")
+	_ = os.MkdirAll(presetsDir, 0o755)
+	_ = os.MkdirAll(wsDir, 0o755)
+
+	basePreset := `
+name: company-base
+default: true
+lookup:
+  - id: entity_header
+    db: default
+    when: numeric
+    sql: "SELECT id, entity_type, trace_id, customer_id FROM entities WHERE id = $1 LIMIT 1"
+    params: ["id"]
+    extract:
+      entity_type: entity_type
+      trace_id: trace_id
+      customer_id: customer_id
+queries:
+  - id: customer_check
+    db: default
+    when: customer_id
+    sql: "SELECT id, email FROM customers WHERE id = $1 LIMIT 1"
+    params: ["customer_id"]
+redis_prefixes: ["base:*"]
+`
+	childWS := `
+name: orders
+extends: company-base
+match:
+  entity_types: ["ORDER_PAY"]
+  prefixes: ["ORD-"]
+queries:
+  - id: order_items
+    db: billing
+    sql: "SELECT id, status, error_message FROM order_items WHERE order_id = $1 LIMIT 5"
+    params: ["id"]
+k8s:
+  deployments: ["order-api"]
+redis_prefixes: ["order:*"]
+`
+	if err := os.WriteFile(filepath.Join(presetsDir, "company-base.yaml"), []byte(basePreset), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "orders.yaml"), []byte(childWS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, err := LoadRegistry(cfgDir, "")
+	if err != nil {
+		t.Fatalf("LoadRegistry failed: %v", err)
+	}
+	if reg.DefaultPreset() == nil || reg.DefaultPreset().Name != "company-base" {
+		t.Fatalf("expected default preset company-base, got %+v", reg.DefaultPreset())
+	}
+
+	ws := reg.ResolveWorkspace("", "ORD-9001", "", nil)
+	if ws == nil || ws.Name != "orders" {
+		t.Fatalf("expected orders workspace via prefix match, got %+v", ws)
+	}
+	if len(ws.Lookup) != 1 || ws.Lookup[0].ID != "entity_header" {
+		t.Fatalf("expected inherited lookup query, got %+v", ws.Lookup)
+	}
+	if len(ws.Queries) != 2 || ws.Queries[0].ID != "customer_check" || ws.Queries[1].ID != "order_items" {
+		t.Fatalf("expected merged queries [customer_check, order_items], got %+v", ws.Queries)
+	}
+	if !slices.Equal(ws.RedisPrefixes, []string{"base:*", "order:*"}) {
+		t.Fatalf("expected merged redis prefixes, got %v", ws.RedisPrefixes)
+	}
+}
+
+func TestRegistryDetectsCircularExtends(t *testing.T) {
+	cfgDir := t.TempDir()
+	wsDir := filepath.Join(cfgDir, "workspaces")
+	_ = os.MkdirAll(wsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(wsDir, "a.yaml"), []byte("name: a\nextends: b\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "b.yaml"), []byte("name: b\nextends: a\n"), 0o644)
+
+	_, err := LoadRegistry(cfgDir, "")
+	if err == nil || !strings.Contains(err.Error(), "circular extends") {
+		t.Fatalf("expected circular extends error, got %v", err)
+	}
+}
+
+func TestInvestigateLookupChainingAutoCorrelatesLogsAndZeroNoise(t *testing.T) {
+	cfgDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(cfgDir, "presets"), 0o755)
+	_ = os.MkdirAll(filepath.Join(cfgDir, "workspaces"), 0o755)
+
+	base := `
+name: base
+default: true
+lookup:
+  - id: header
+    db: default
+    when: numeric
+    sql: "SELECT id, kind, trace_id, customer_id FROM entities WHERE id = $1 LIMIT 1"
+    params: ["id"]
+    extract:
+      entity_type: kind
+      trace_id: trace_id
+      customer_id: customer_id
+`
+	child := `
+name: checkout
+extends: base
+match:
+  entity_types: ["CHECKOUT"]
+queries:
+  - id: payment_rows
+    db: billing
+    when: customer_id
+    sql: "SELECT id, error_message FROM payments WHERE customer_id = $1 LIMIT 5"
+    params: ["customer_id"]
+k8s:
+  deployments: ["checkout-api"]
+`
+	_ = os.WriteFile(filepath.Join(cfgDir, "presets", "base.yaml"), []byte(base), 0o644)
+	_ = os.WriteFile(filepath.Join(cfgDir, "workspaces", "checkout.yaml"), []byte(child), 0o644)
+
+	reg, err := LoadRegistry(cfgDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fb := &fakeBackend{
+		env:  "staging",
+		ns:   "staging-ns",
+		caps: Capabilities{DB: true, K8s: true, Logs: true}, // RabbitMQ, Redis, Rundeck NOT configured
+		queryHandler: func(dbAlias, sqlText string, args ...any) (*QueryResult, error) {
+			if strings.Contains(sqlText, "FROM entities") {
+				return &QueryResult{
+					RowCount: 1,
+					Provider: "direct:postgres:default",
+					Rows: []map[string]any{{
+						"id":          int64(42001),
+						"kind":        "CHECKOUT",
+						"trace_id":    "trc-998877",
+						"customer_id": int64(777),
+					}},
+				}, nil
+			}
+			if dbAlias == "billing" {
+				if len(args) != 1 || args[0] != int64(777) {
+					t.Errorf("expected extracted customer_id=777, got %v", args)
+				}
+				return &QueryResult{
+					RowCount: 1,
+					Provider: "direct:postgres:billing",
+					Rows:     []map[string]any{{"id": 1, "error_message": "card declined"}},
+				}, nil
+			}
+			return &QueryResult{Provider: "direct:postgres:" + dbAlias}, nil
+		},
+		logs: []LogEntry{{App: "checkout-api", Level: "ERROR", Message: "context deadline exceeded calling payment-gateway"}},
+	}
+
+	eng := NewEngine(fb, reg)
+	rep := eng.Investigate(context.Background(), "42001", "", false, nil)
+
+	if rep.Workspace != "checkout" {
+		t.Fatalf("expected auto-routed workspace checkout from lookup entity_type, got %q", rep.Workspace)
+	}
+	if rep.Context.TraceID != "trc-998877" || rep.Context.Vars["customer_id"] != "777" {
+		t.Fatalf("expected extracted trace_id and customer_id, got %+v", rep.Context)
+	}
+	if !strings.Contains(fb.lastGrep, "42001") || !strings.Contains(fb.lastGrep, "trc-998877") {
+		t.Fatalf("expected auto-correlated grep with both id and trace_id, got %q", fb.lastGrep)
+	}
+	// Zero-noise: RabbitMQ, Redis, Rundeck must not appear in stages when unconfigured.
+	for _, st := range rep.Stages {
+		if strings.Contains(st.Name, "RabbitMQ") || strings.Contains(st.Name, "Redis") || strings.Contains(st.Name, "Rundeck") {
+			t.Fatalf("expected unconfigured provider stage skipped, got %q", st.Name)
+		}
+	}
+	if rep.Verdict.Status != "CRITICAL" {
+		t.Fatalf("expected CRITICAL verdict from DB error + timeout rule, got %+v", rep.Verdict)
+	}
+}
+
+func TestInvestigateNoProvidersReturnsIncomplete(t *testing.T) {
+	reg, _ := LoadRegistry("", "")
+	fb := &fakeBackend{env: "default", caps: Capabilities{}}
+	rep := NewEngine(fb, reg).Investigate(context.Background(), "12345", "", false, nil)
+	if rep.Verdict.Status != "INCOMPLETE" || len(rep.Gaps) == 0 {
+		t.Fatalf("expected INCOMPLETE with setup gap when no providers configured, got %+v", rep)
+	}
+
+	// Only Rundeck configured with empty rundeck_filter -> 0 stages run -> must still be INCOMPLETE, never HEALTHY.
+	reg.Workspaces["orders"] = WorkspaceSpec{Name: "orders", Queries: []YAMLQuery{{ID: "q1", SQL: "SELECT 1"}}}
+	fb2 := &fakeBackend{env: "default", caps: Capabilities{Rundeck: true}}
+	rep2 := NewEngine(fb2, reg).Investigate(context.Background(), "12345", "orders", false, nil)
+	if rep2.Verdict.Status != "INCOMPLETE" {
+		t.Fatalf("expected INCOMPLETE when 0 stages executed, got %+v", rep2.Verdict)
+	}
+}
+
+func TestEngineRecentLogRoutingAndFastPath(t *testing.T) {
+	reg, err := LoadRegistry("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.Workspaces["orders"] = WorkspaceSpec{
+		Name: "orders",
+		K8s:  WorkspaceK8sConfig{Deployments: []string{"order-api"}},
+		RecentQueries: []YAMLQuery{
+			{ID: "latest_orders", DB: "default", SQL: "SELECT id FROM orders LIMIT 3"},
+		},
+	}
+
+	t.Run("targeted_workspace_uses_k8s_and_recent_queries", func(t *testing.T) {
+		fb := &fakeBackend{
+			env:  "staging",
+			ns:   "staging-ns",
+			caps: Capabilities{DB: true, K8s: true, Logs: true, RabbitMQ: true},
+			logs: []LogEntry{{App: "order-api", Level: "ERROR", Message: "context deadline exceeded"}},
+		}
+		rep := NewEngine(fb, reg).Recent(context.Background(), 15, "orders", "", "", 0, false)
+		if fb.targetedCalls != 1 || fb.broadCalls != 0 {
+			t.Fatalf("expected targeted K8s logs first, got targeted=%d broad=%d", fb.targetedCalls, fb.broadCalls)
+		}
+		if len(fb.querySQLs) != 1 {
+			t.Fatalf("expected recent_queries executed, got %v", fb.querySQLs)
+		}
+		if rep.Verdict.Status != "CRITICAL" {
+			t.Fatalf("expected CRITICAL from timeout rule, got %+v", rep.Verdict)
+		}
+	})
+
+	t.Run("grep_fast_path_skips_health_and_sets_2000_tail", func(t *testing.T) {
+		fb := &fakeBackend{
+			env:  "staging",
+			ns:   "staging-ns",
+			caps: Capabilities{DB: true, K8s: true, Logs: true, RabbitMQ: true},
+			logs: []LogEntry{{App: "order-api", Level: "INFO", Message: "matched keyword"}},
+		}
+		rep := NewEngine(fb, reg).Recent(context.Background(), 30, "", "order-api", "foo|bar", 0, true)
+		if fb.lastTailPerPod != 2000 || !fb.lastPrevious {
+			t.Fatalf("expected tail=2000 previous=true, got tail=%d prev=%v", fb.lastTailPerPod, fb.lastPrevious)
+		}
+		if len(rep.Stages) != 1 || rep.Stages[0].Name != "1. Recent Logs" {
+			t.Fatalf("expected logs-only fast-path, got stages=%+v", rep.Stages)
+		}
+	})
+
+	t.Run("general_without_workspace_uses_broad_search", func(t *testing.T) {
+		fb := &fakeBackend{env: "staging", ns: "staging-ns", caps: Capabilities{Logs: true}}
+		_ = NewEngine(fb, reg).Recent(context.Background(), 10, "", "", "", 0, false)
+		if fb.broadCalls != 1 || fb.targetedCalls != 0 {
+			t.Fatalf("expected broad search, got broad=%d targeted=%d", fb.broadCalls, fb.targetedCalls)
+		}
+	})
+}
+
+func TestEngineTraceNoLogsReturnsIncomplete(t *testing.T) {
+	reg, _ := LoadRegistry("", "")
+	fb := &fakeBackend{env: "staging", ns: "staging-ns", caps: Capabilities{Logs: true}}
+	rep := NewEngine(fb, reg).Trace(context.Background(), "trc-missing-123", "", 180)
+	if rep.Verdict.Status != "INCOMPLETE" {
+		t.Fatalf("expected INCOMPLETE when no logs found, got %+v", rep.Verdict)
+	}
+}
+
+func TestParseStageFilter(t *testing.T) {
+	f, err := ParseStageFilter("db,k8s,logs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.Names(), []string{"db", "k8s"}) {
+		t.Fatalf("unexpected filter names: %v", f.Names())
+	}
+	if _, err := ParseStageFilter("invalid_stage"); err == nil {
+		t.Fatal("expected error for invalid stage")
+	}
+}
+
+func TestGrepMatcherAndSQLClause(t *testing.T) {
+	m := CompileGrepMatcher(`timeout\|refused`)
+	if !m("Connection REFUSED") || !m("request timeout") || m("all ok") {
+		t.Fatal("BRE alternation matcher failed")
+	}
+	sql := BuildSQLGrepClause(`alpha\|beta`)
+	if sql != "(log ILIKE '%alpha%' OR log ILIKE '%beta%')" {
+		t.Fatalf("unexpected SQL grep clause: %q", sql)
+	}
+}
+
+func TestExtractRowError(t *testing.T) {
+	if got := extractRowError(map[string]any{"error_message": "insufficient funds"}); got != "error_message=insufficient funds" {
+		t.Fatalf("unexpected flat error: %q", got)
+	}
+	if got := extractRowError(map[string]any{"response_payload": `{"errorCode":"E502","message":"upstream failed"}`}); !strings.Contains(got, "E502") {
+		t.Fatalf("unexpected json error: %q", got)
+	}
+	if got := extractRowError(map[string]any{"response_payload": `{"responseCode":"200","message":"ok"}`}); got != "" {
+		t.Fatalf("expected success json ignored, got %q", got)
+	}
+}

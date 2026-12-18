@@ -1,0 +1,4 @@
+.env
+qxray
+*.test
+coverage.out

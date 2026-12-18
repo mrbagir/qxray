@@ -1,0 +1,92 @@
+name: orders-sample
+description: "Starter workspace template (copy to ./.qxray.yaml or ~/.config/qxray/workspaces/<name>.yaml)"
+# extends: base-preset   # Optional: inherit lookup, queries, k8s targets, and queues from ~/.config/qxray/presets/<name>.yaml
+
+match:
+  entity_types:
+    - "ORDER_CHECKOUT"
+    - "ORDER_REFUND"
+  prefixes:
+    - "ORD-"
+  apps:
+    - "order-api"
+    - "payment-worker"
+
+# Strictly read-only: single-statement SELECT / CTE (WITH ... SELECT) / SHOW / EXPLAIN (no ANALYZE).
+# Limits & reference:
+#   - Max 50 rows returned per query (aggregate with jsonb_agg / JSON_ARRAYAGG when returning large sets).
+#   - db aliases: default (main DB), or any DB_<ENV>_<ALIAS>_NAME / DB_<ENV>_<ALIAS>_URL, or literal DB name.
+#   - Built-in params: id (int64 if numeric else string), id_text (string), raw_input / input, trace_id, last_minutes,
+#     plus any dynamic variable name populated by `lookup[*].extract`.
+
+# Stage 1 pre-queries: run first to resolve correlation variables (entity_type, trace_id, customer_id, etc.).
+# Extracted trace_id / correlation_id / external_id values automatically feed into Stage 6 log searches.
+lookup:
+  - id: order_header
+    db: default
+    when: always # always | numeric | uuid | <var_name>
+    description: "Resolve order header and correlation identifiers"
+    sql: |
+      SELECT id, order_type, customer_id, trace_id, status, updated_at
+      FROM orders
+      WHERE order_no = $1
+      LIMIT 1
+    params: ["raw_input"]
+    extract:
+      entity_type: order_type
+      customer_id: customer_id
+      trace_id: trace_id
+
+# Stage 2 parallel queries: can reference built-in params or variables extracted by `lookup`.
+queries:
+  - id: payment_attempts
+    db: default
+    when: "id"
+    description: "Recent payment attempts linked to this order"
+    sql: |
+      SELECT id, status, error_code, response_payload, created_at
+      FROM payments
+      WHERE order_id = $1
+      ORDER BY created_at DESC
+      LIMIT 10
+    params: ["id"]
+
+# Optional curated queries executed during `qxray recent -w <workspace>` (skipped when --app or --grep is set).
+recent_queries:
+  - id: latest_failed_orders
+    db: default
+    description: "5 most recent failed orders"
+    sql: |
+      SELECT id, order_no, status, updated_at
+      FROM orders
+      WHERE status = 'FAILED'
+      ORDER BY updated_at DESC
+      LIMIT 5
+
+k8s:
+  deployments:
+    - "order-api"
+    - "payment-worker"
+  required_envs:
+    order-api:
+      - "PAYMENT_API_URL"
+  environments:
+    dev:
+      namespace: dev
+      targets:
+        - deployment: order-api
+          container: app
+        - deployment: payment-worker
+          container: worker
+          previous: false
+    staging:
+      namespace: staging
+      targets:
+        - deployment: order-api
+          container: app
+
+rabbitmq_queues:
+  - "orders"
+redis_prefixes:
+  - "order:*"
+rundeck_filter: ""

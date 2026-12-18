@@ -1,0 +1,313 @@
+package report
+
+import (
+	"cmp"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/mrbagir/qxray/internal/probe"
+	"github.com/mrbagir/qxray/internal/redact"
+)
+
+type aiStage struct {
+	Name     string         `json:"name"`
+	Status   probe.Severity `json:"status"`
+	Provider string         `json:"provider"`
+	Summary  string         `json:"summary"`
+	Data     map[string]any `json:"data,omitempty"`
+}
+
+type aiGuidance struct {
+	Action string   `json:"action"`
+	Steps  []string `json:"steps"`
+}
+
+type aiBundle struct {
+	RunID         string                `json:"run_id"`
+	Mode          string                `json:"mode"`
+	Input         string                `json:"input"`
+	Env           string                `json:"env"`
+	Workspace     string                `json:"workspace,omitempty"`
+	ProvidersUsed []string              `json:"providers_used"`
+	Context       probe.ResolvedContext `json:"context"`
+	Verdict       probe.Verdict         `json:"verdict"`
+	Findings      []probe.Finding       `json:"findings"`
+	Timeline      []probe.TimelineEvent `json:"timeline,omitempty"`
+	Evidence      []aiStage             `json:"evidence"`
+	Gaps          []probe.Gap           `json:"gaps,omitempty"`
+	DurationMs    int64                 `json:"duration_ms"`
+	AIGuidance    aiGuidance            `json:"ai_guidance"`
+}
+
+var (
+	setupGuidanceSteps = []string{
+		"No infrastructure providers were reachable. Run 'qxray doctor --env <env>' first to see which credentials or kubeconfig routes are missing.",
+		"Offer to configure ~/.config/qxray/.env (or reuse an existing project .env with DATABASE_URL / REDIS_URL / ~/.kube/config): run 'qxray init', populate only the needed credentials (single-quoted values, mode 0600), and verify with 'qxray doctor --env <env>'.",
+		"Humans in an interactive terminal can run 'qxray setup' (interactive wizard with auto-detection and masked secret input).",
+		"Do NOT edit workspace YAML files until at least one provider is reachable.",
+	}
+	extendGuidanceSteps = []string{
+		"If no workspace matched or a table/deployment was missing, run 'qxray discover --format json' (or inspect project models/manifests) and 'qxray schema' to create or update ~/.config/qxray/workspaces/<name>.yaml, verify with 'qxray validate <file>' (strictly read-only SQL), and summarize the YAML update at the end of your reply.",
+		"Use 'extends: <preset>' to inherit shared lookup/queries from ~/.config/qxray/presets/<preset>.yaml when multiple services share a base schema.",
+		"Always ask the user for explicit confirmation before creating or modifying ./.qxray.yaml inside a Git repo or global ~/.config/qxray/rules/*.yaml.",
+	}
+	highSignalLogKeywords = []string{"http://", "https://", "payload", "responsecode", "errorcode", "timeout", "panic", "exception"}
+)
+
+func FormatJSON(v any, indent bool) (string, error) {
+	var (
+		b   []byte
+		err error
+	)
+	if indent {
+		b, err = json.MarshalIndent(v, "", "  ")
+	} else {
+		b, err = json.Marshal(v)
+	}
+	if err != nil {
+		return "", err
+	}
+	return redact.Text(string(b)), nil
+}
+
+// SaveHistory persists a JSON snapshot into <configDir>/history/<runID>.json.
+func SaveHistory(configDir, runID string, rep any) (string, error) {
+	if configDir == "" || runID == "" {
+		return "", nil
+	}
+	dir := filepath.Join(configDir, "history")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	out, err := FormatJSON(rep, true)
+	if err != nil {
+		return "", err
+	}
+	target := filepath.Join(dir, runID+".json")
+	if err := os.WriteFile(target, []byte(out), 0o600); err != nil {
+		return "", err
+	}
+	return target, nil
+}
+
+// RenderText formats a Report into a concise terminal summary.
+func RenderText(rep *probe.Report) string {
+	if rep == nil {
+		return ""
+	}
+	ws := cmp.Or(rep.Workspace, "-")
+	var b strings.Builder
+	fmt.Fprintf(&b, "=== QXRAY [%s] env=%s mode=%s workspace=%s (%dms) ===\n", rep.Input, rep.Env, rep.Mode, ws, rep.DurationMs)
+	fmt.Fprintf(&b, "VERDICT : [%s] %s\n", rep.Verdict.Status, rep.Verdict.Summary)
+	if len(rep.ProvidersUsed) > 0 {
+		fmt.Fprintf(&b, "SOURCES : %s\n", strings.Join(rep.ProvidersUsed, ", "))
+	}
+
+	if len(rep.Findings) > 0 {
+		b.WriteString("\nFINDINGS:\n")
+		for _, f := range rep.Findings {
+			fmt.Fprintf(&b, "  [%s] (%s) %s\n", f.Severity, f.Category, f.Message)
+		}
+	}
+	if len(rep.Stages) > 0 {
+		b.WriteString("\nSTAGES:\n")
+		for _, st := range rep.Stages {
+			fmt.Fprintf(&b, "  - %-26s [%-4s] (%dms) %s\n", st.Name, st.Status, st.DurationMs, st.Summary)
+		}
+	}
+	if len(rep.Timeline) > 0 {
+		b.WriteString("\nTIMELINE:\n")
+		for _, ev := range rep.Timeline[:min(len(rep.Timeline), 15)] {
+			fmt.Fprintf(&b, "  %s [%s] %s\n", ev.Timestamp, ev.Source, ev.Event)
+		}
+	}
+	if len(rep.ProvidersUsed) == 0 {
+		env := cmp.Or(rep.Env, "default")
+		fmt.Fprintf(&b, "\nNEXT STEPS (setup .env / kubeconfig):\n")
+		fmt.Fprintf(&b, "  1. Run 'qxray setup --env %s' (interactive wizard) OR 'qxray init' and edit ~/.config/qxray/.env\n", env)
+		fmt.Fprintf(&b, "  2. Verify connectivity: qxray doctor --env %s\n", env)
+	} else if len(rep.Gaps) > 0 {
+		b.WriteString("\nGAPS (unverified / incomplete):\n")
+		showSchemaTip := false
+		for _, g := range rep.Gaps {
+			if g.Reason == "no_workspace_config" || g.Reason == "query_errors" {
+				showSchemaTip = true
+			}
+			fmt.Fprintf(&b, "  ! %s (%s) -> %s\n", g.Probe, g.Reason, g.Hint)
+		}
+		if showSchemaTip {
+			b.WriteString("  Tip: Run 'qxray discover' + 'qxray schema' to create a workspace YAML, then verify with 'qxray validate <file>'.\n")
+		}
+	} else if ws != "-" {
+		fmt.Fprintf(&b, "\nTip: Missing tables or deployments for %s? Run 'qxray discover' and 'qxray validate <file>' to extend ~/.config/qxray/workspaces/%s.yaml.\n", ws, ws)
+	}
+	return redact.Text(b.String())
+}
+
+// RenderAIBundle produces a token-efficient JSON Evidence Bundle optimized for AI coding agents.
+func RenderAIBundle(rep *probe.Report) (string, error) {
+	if rep == nil {
+		return "{}", nil
+	}
+	evidence := make([]aiStage, 0, len(rep.Stages))
+	for _, st := range rep.Stages {
+		entry := aiStage{Name: st.Name, Status: st.Status, Provider: st.Provider, Summary: st.Summary}
+		if len(st.Data) > 0 {
+			if compacted := compactStageData(st.Name, st.Data); len(compacted) > 0 {
+				entry.Data = compacted
+			}
+		}
+		evidence = append(evidence, entry)
+	}
+
+	guidance := aiGuidance{Action: "setup_env_and_doctor", Steps: setupGuidanceSteps}
+	if len(rep.ProvidersUsed) > 0 {
+		action := "extend_workspace_if_incomplete"
+		if len(rep.Gaps) > 0 {
+			action = "fill_gaps_and_propose_yaml"
+		}
+		guidance = aiGuidance{Action: action, Steps: extendGuidanceSteps}
+	}
+
+	return FormatJSON(aiBundle{
+		RunID:         rep.RunID,
+		Mode:          rep.Mode,
+		Input:         rep.Input,
+		Env:           rep.Env,
+		Workspace:     rep.Workspace,
+		ProvidersUsed: rep.ProvidersUsed,
+		Context:       rep.Context,
+		Verdict:       rep.Verdict,
+		Findings:      rep.Findings,
+		Timeline:      compactTimeline(rep.Timeline),
+		Evidence:      evidence,
+		Gaps:          rep.Gaps,
+		DurationMs:    rep.DurationMs,
+		AIGuidance:    guidance,
+	}, true)
+}
+
+func compactStageData(stageName string, data map[string]any) map[string]any {
+	if jobs, ok := data["jobs"].([]probe.RundeckJobInfo); ok && strings.Contains(strings.ToLower(stageName), "rundeck") {
+		var problemJobs []probe.RundeckJobInfo
+		for _, j := range jobs {
+			if j.Scheduled && (!j.ScheduleEnabled || !j.Enabled) {
+				problemJobs = append(problemJobs, j)
+			}
+		}
+		out := map[string]any{"total_jobs": len(jobs)}
+		if len(problemJobs) > 0 {
+			out["problem_jobs"] = problemJobs
+		}
+		if running, ok := data["running"].([]probe.RundeckExecInfo); ok && len(running) > 0 {
+			out["running"] = running
+		}
+		return out
+	}
+
+	_, hasDeploys := data["deployments"]
+	_, hasPods := data["pods"]
+	if hasDeploys || hasPods {
+		out := make(map[string]any)
+		if deploys, ok := data["deployments"].([]probe.K8sDeployInfo); ok {
+			var keep []probe.K8sDeployInfo
+			healthy := 0
+			for _, d := range deploys {
+				if d.Desired == 0 || d.Ready == 0 || len(d.MissingEnvs) > 0 || len(d.EnvValues) > 0 {
+					keep = append(keep, d)
+				} else {
+					healthy++
+				}
+			}
+			out["healthy_deployments"] = healthy
+			if len(keep) > 0 {
+				out["deployments"] = keep
+			}
+		}
+		if pods, ok := data["pods"].([]probe.K8sPodInfo); ok {
+			var keep []probe.K8sPodInfo
+			healthy := 0
+			for _, p := range pods {
+				if !p.Ready || p.Phase != "Running" || p.Restarts > 0 {
+					keep = append(keep, p)
+				} else {
+					healthy++
+				}
+			}
+			out["healthy_pods"] = healthy
+			if len(keep) > 0 {
+				out["pods"] = keep
+			}
+		}
+		if logs, ok := data["matched_logs"]; ok {
+			if typed, ok := logs.([]probe.LogEntry); ok {
+				out["matched_logs"] = compactMatchedLogs(typed)
+			} else {
+				out["matched_logs"] = logs
+			}
+		}
+		return out
+	}
+
+	if logs, ok := data["sample_logs"].([]probe.LogEntry); ok {
+		out := maps.Clone(data)
+		out["sample_logs"] = compactMatchedLogs(logs)
+		return out
+	}
+
+	return data
+}
+
+func compactMatchedLogs(items []probe.LogEntry) []probe.LogEntry {
+	seen := make(map[string]bool, len(items))
+	out := make([]probe.LogEntry, 0, len(items))
+	for _, l := range items {
+		key := l.App + "\x00" + l.Message
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if !isHighSignalLog(l) {
+			l.Raw = ""
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+func isHighSignalLog(l probe.LogEntry) bool {
+	switch strings.ToUpper(l.Level) {
+	case "ERROR", "WARN", "FATAL", "PANIC":
+		return true
+	}
+	combined := strings.ToLower(l.Message + " " + l.Raw)
+	return slices.ContainsFunc(highSignalLogKeywords, func(kw string) bool { return strings.Contains(combined, kw) })
+}
+
+func compactTimeline(items []probe.TimelineEvent) []probe.TimelineEvent {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]probe.TimelineEvent, 0, min(len(items), 12))
+	for _, ev := range items {
+		key := ev.Source + "\x00" + ev.Event
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if len(ev.Event) > 220 {
+			ev.Event = ev.Event[:220] + "..."
+		}
+		out = append(out, ev)
+		if len(out) >= 12 {
+			break
+		}
+	}
+	return out
+}
