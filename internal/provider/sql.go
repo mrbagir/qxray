@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,7 +23,10 @@ const (
 	maxRowsReturned     = 50
 )
 
-var pgPlaceholderRe = regexp.MustCompile(`\$\d+`)
+var (
+	pgPlaceholderRe = regexp.MustCompile(`\$\d+`)
+	pgxEncodeArgRe  = regexp.MustCompile(`failed to encode args\[(\d+)\]:`)
+)
 
 // SQLClient executes strictly read-only queries against PostgreSQL (pgx) or MySQL/MariaDB (go-sql-driver/mysql).
 type SQLClient struct {
@@ -112,9 +117,24 @@ func queryPostgres(ctx context.Context, dsn, displayName, sqlText string, args .
 	}
 	defer conn.Close(ctx)
 
-	rows, err := conn.Query(ctx, sqlText, args...)
-	if err != nil {
-		return nil, err
+	execArgs := slices.Clone(args)
+	var (
+		rows pgx.Rows
+		qErr error
+	)
+	for attempt := 0; attempt <= len(execArgs); attempt++ {
+		rows, qErr = conn.Query(ctx, sqlText, execArgs...)
+		if qErr == nil {
+			break
+		}
+		if nextArgs, ok := coercePostgresArgOnEncodeErr(qErr, execArgs); ok {
+			execArgs = nextArgs
+			continue
+		}
+		return nil, qErr
+	}
+	if qErr != nil {
+		return nil, qErr
 	}
 	defer rows.Close()
 
@@ -190,6 +210,39 @@ func queryMySQL(ctx context.Context, dsn, displayName, sqlText string, args ...a
 		RowCount: len(outRows),
 		Provider: "direct:mysql:" + displayName,
 	}, nil
+}
+
+// coercePostgresArgOnEncodeErr adapts int64 <-> string argument type when pgx rejects
+// a parameter encoding against a TEXT/VARCHAR (OID 25/1043) or INT (OID 20/23) column.
+func coercePostgresArgOnEncodeErr(err error, args []any) ([]any, bool) {
+	if err == nil || len(args) == 0 {
+		return nil, false
+	}
+	msg := err.Error()
+	m := pgxEncodeArgRe.FindStringSubmatch(msg)
+	if len(m) < 2 {
+		return nil, false
+	}
+	idx, convErr := strconv.Atoi(m[1])
+	if convErr != nil || idx < 0 || idx >= len(args) {
+		return nil, false
+	}
+	next := slices.Clone(args)
+	switch v := next[idx].(type) {
+	case int64:
+		if strings.Contains(msg, "OID 25") || strings.Contains(msg, "OID 1043") || strings.Contains(msg, "for text") || strings.Contains(msg, "for varchar") {
+			next[idx] = strconv.FormatInt(v, 10)
+			return next, true
+		}
+	case string:
+		if strings.Contains(msg, "OID 20") || strings.Contains(msg, "OID 23") || strings.Contains(msg, "for int") {
+			if n, pErr := strconv.ParseInt(strings.TrimSpace(v), 10, 64); pErr == nil {
+				next[idx] = n
+				return next, true
+			}
+		}
+	}
+	return nil, false
 }
 
 // convertMySQLPlaceholders converts Postgres-style $1/$2 positional parameters to ? when no ? is present.

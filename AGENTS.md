@@ -15,11 +15,12 @@ When the user asks to investigate an incident, entity ID, trace ID, or service e
    - Do **not** create or edit workspace YAML files until at least one provider is reachable.
    - Guide the user to configure `.env` (or run `qxray setup` in an interactive terminal) with mode `0600` and single-quoted values. Never print raw secrets or passwords.
 
-3. **Bootstrap & extend workspaces cleanly (Hybrid Turbo)**:
-   - When no workspace matched or a table/deployment is missing, run `qxray discover --env <env> --format json` (and/or inspect project models/migrations/manifests) plus `qxray schema`.
-   - You may create or update personal `~/.config/qxray/workspaces/<name>.yaml` directly, validate it with `qxray validate <file>`, and summarize the YAML change at the end of your reply.
+3. **Auto-Fix & Extend Workspaces Cleanly (Hybrid Turbo)**:
+   - When `gaps` reports `yaml_validation_errors` (e.g., unknown/outdated fields) or `query_errors` on personal files under `~/.config/qxray/workspaces/` or `~/.config/qxray/presets/`, **automatically fix them**: run `qxray schema` (and `qxray discover --env <env> --format json` if needed), update the YAML directly, verify with `qxray validate <file>`, re-run the original `qxray` command, and summarize what you fixed at the end.
+   - When no workspace matched or a table/deployment is missing, run `qxray discover --env <env> --format json` (and/or inspect project models/manifests) plus `qxray schema`, create or update `~/.config/qxray/workspaces/<name>.yaml`, validate with `qxray validate <file>`, and summarize the YAML change.
+   - If a provider fails or is skipped in `qxray doctor` while credentials may exist under outdated/different key names in `.env`, inspect `.env` key names (never print secret values) against `~/.config/qxray/.env.example`, ask confirmation before modifying `.env` (mode `0600`, single-quoted), then re-run.
    - Always ask explicit user confirmation before creating or modifying `./.qxray.yaml` inside a Git repository or global `~/.config/qxray/rules/*.yaml`.
-   - Use `extends: <preset>` when multiple services share base `lookup` queries or cluster config from `~/.config/qxray/presets/`.
+   - Use `extends: <preset>` (or a base preset with `default: true`) when multiple services share base `lookup` queries or cluster config from `~/.config/qxray/presets/`.
 
 4. **Strict Read-Only Contract**:
    - `qxray` is strictly read-only (`SELECT`, CTE `WITH ... SELECT`, `SHOW`, non-ANALYZE `EXPLAIN`; max 50 rows/query).

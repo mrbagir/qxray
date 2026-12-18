@@ -91,3 +91,47 @@ func TestRenderTextShowsSetupHintWhenNoProviders(t *testing.T) {
 		t.Fatalf("expected setup hint in text output, got:\n%s", out)
 	}
 }
+
+func TestRenderAIBundleCompactsRabbitMQAndAutoFixGuidance(t *testing.T) {
+	queues := make([]probe.RabbitQueueInfo, 0, 120)
+	for i := range 100 {
+		queues = append(queues, probe.RabbitQueueInfo{Name: "ok-q", Consumers: 2, MessagesReady: i % 3})
+	}
+	for range 20 {
+		queues = append(queues, probe.RabbitQueueInfo{Name: "stuck-q", Consumers: 0, MessagesReady: 5})
+	}
+
+	rep := &probe.Report{
+		Mode:          "recent",
+		Env:           "staging",
+		ProvidersUsed: []string{"direct:rabbitmq"},
+		Stages: []probe.StageResult{
+			{Name: "3. RabbitMQ Queues", Status: probe.SeverityCrit, Provider: "direct:rabbitmq", Data: map[string]any{"queues": queues}},
+		},
+		Gaps: []probe.Gap{{Probe: "workspace.yaml", Reason: "yaml_validation_errors", Hint: "field unknown not found"}},
+	}
+
+	out, err := RenderAIBundle(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Evidence []struct {
+			Data map[string]any `json:"data"`
+		} `json:"evidence"`
+		AIGuidance aiGuidance `json:"ai_guidance"`
+	}
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed.AIGuidance.Action != "auto_fix_config_and_retry" {
+		t.Fatalf("expected auto_fix_config_and_retry guidance, got %q", parsed.AIGuidance.Action)
+	}
+	data := parsed.Evidence[0].Data
+	if data["healthy_queues"].(float64) != 100 || data["problem_queues_total"].(float64) != 20 {
+		t.Fatalf("expected compacted RabbitMQ counts, got %+v", data)
+	}
+	if got := len(data["queues"].([]any)); got != 15 {
+		t.Fatalf("expected problem queues capped at 15, got %d", got)
+	}
+}

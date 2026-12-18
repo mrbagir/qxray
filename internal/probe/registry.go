@@ -1,8 +1,11 @@
 package probe
 
 import (
+	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -374,10 +377,19 @@ func matchesWorkspace(m WorkspaceMatch, upperIn, upperType string, apps []string
 	return false
 }
 
+func decodeStrictYAML(raw []byte, out any) error {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(out); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
+}
+
 func ParseAndValidateWorkspace(raw []byte) (*WorkspaceSpec, error) {
 	var spec WorkspaceSpec
-	if err := yaml.Unmarshal(raw, &spec); err != nil {
-		return nil, fmt.Errorf("invalid YAML syntax: %w", err)
+	if err := decodeStrictYAML(raw, &spec); err != nil {
+		return nil, fmt.Errorf("invalid YAML syntax or unknown field: %w (run 'qxray schema' for valid fields)", err)
 	}
 	if strings.TrimSpace(spec.Name) == "" {
 		return nil, fmt.Errorf("workspace 'name' is required")
@@ -408,8 +420,8 @@ func validateYAMLQueries(kind string, queries []YAMLQuery) error {
 
 func ParseAndValidateRules(raw []byte) (*RuleFile, error) {
 	var rf RuleFile
-	if err := yaml.Unmarshal(raw, &rf); err != nil {
-		return nil, fmt.Errorf("invalid YAML syntax: %w", err)
+	if err := decodeStrictYAML(raw, &rf); err != nil {
+		return nil, fmt.Errorf("invalid YAML syntax or unknown field: %w (run 'qxray schema' for valid fields)", err)
 	}
 	if len(rf.Rules) == 0 {
 		return nil, fmt.Errorf("rules list cannot be empty")

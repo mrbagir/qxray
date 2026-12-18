@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -134,6 +135,10 @@ func (c *K8sClient) newConsoleHTTPClient(jar http.CookieJar, timeout time.Durati
 }
 
 func (c *K8sClient) Namespace() string { return c.namespace }
+
+func (c *K8sClient) hasConsoleCreds() bool {
+	return slices.ContainsFunc(c.accounts, func(a k8sAccount) bool { return a.user != "" && a.password != "" })
+}
 
 func (c *K8sClient) Configured() bool {
 	return (c.server != "" && (len(c.accounts) > 0 || c.hasClientCert)) || (c.consoleURL != "" && len(c.accounts) > 0)
@@ -380,7 +385,8 @@ func (c *K8sClient) resolveAndGet(ctx context.Context, path, failedMode, failedT
 	if lastErr == nil {
 		lastErr = fmt.Errorf("kubernetes authentication failed for %s", cmp.Or(c.server, c.consoleURL))
 	}
-	if ctx.Err() == nil && (c.server == "" || c.nativeDead) && (c.consoleURL == "" || c.consoleDead) {
+	consoleUnavailable := c.consoleURL == "" || c.consoleDead || !c.hasConsoleCreds()
+	if ctx.Err() == nil && (c.server == "" || c.nativeDead) && consoleUnavailable {
 		c.mu.Lock()
 		c.unreachableErr = lastErr
 		c.mu.Unlock()

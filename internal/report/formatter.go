@@ -47,13 +47,18 @@ type aiBundle struct {
 var (
 	setupGuidanceSteps = []string{
 		"No infrastructure providers were reachable. Run 'qxray doctor --env <env>' first to see which credentials or kubeconfig routes are missing.",
-		"Offer to configure ~/.config/qxray/.env (or reuse an existing project .env with DATABASE_URL / REDIS_URL / ~/.kube/config): run 'qxray init', populate only the needed credentials (single-quoted values, mode 0600), and verify with 'qxray doctor --env <env>'.",
+		"Compare existing .env key names (NEVER print raw secret values) against ~/.config/qxray/.env.example (run 'qxray init' if missing) to detect missing or outdated variable names. Ask the user for confirmation before updating .env (single-quoted values, mode 0600), then re-run 'qxray doctor --env <env>' and retry the original qxray command.",
 		"Humans in an interactive terminal can run 'qxray setup' (interactive wizard with auto-detection and masked secret input).",
 		"Do NOT edit workspace YAML files until at least one provider is reachable.",
 	}
+	autoFixGuidanceSteps = []string{
+		"YAML validation or query errors were detected in gaps. For personal files under ~/.config/qxray/workspaces/ or ~/.config/qxray/presets/, automatically fix them now: run 'qxray schema' (and 'qxray discover --env <env> --format json' if tables/deployments changed), update the YAML to valid fields/queries, verify with 'qxray validate <file>', re-run the original qxray command, and summarize what you fixed at the end.",
+		"If a provider is unreachable or missing in 'qxray doctor --env <env>' while credentials may exist under outdated/different key names in .env, inspect .env key names (NEVER print secret values) against ~/.config/qxray/.env.example, ask user confirmation before updating .env (mode 0600, single-quoted), and re-run.",
+		"Always ask explicit user confirmation before modifying repo-tracked ./.qxray.yaml or global ~/.config/qxray/rules/*.yaml.",
+	}
 	extendGuidanceSteps = []string{
-		"If no workspace matched or a table/deployment was missing, run 'qxray discover --format json' (or inspect project models/manifests) and 'qxray schema' to create or update ~/.config/qxray/workspaces/<name>.yaml, verify with 'qxray validate <file>' (strictly read-only SQL), and summarize the YAML update at the end of your reply.",
-		"Use 'extends: <preset>' to inherit shared lookup/queries from ~/.config/qxray/presets/<preset>.yaml when multiple services share a base schema.",
+		"If no workspace matched or a table/deployment was missing, run 'qxray discover --env <env> --format json' (or inspect project models/manifests) and 'qxray schema' to automatically create or update ~/.config/qxray/workspaces/<name>.yaml, verify with 'qxray validate <file>' (strictly read-only SQL), re-run qxray, and summarize the YAML update at the end of your reply.",
+		"Use 'extends: <preset>' (or a base preset with 'default: true') in ~/.config/qxray/presets/<preset>.yaml when multiple services share base lookup queries.",
 		"Always ask the user for explicit confirmation before creating or modifying ./.qxray.yaml inside a Git repo or global ~/.config/qxray/rules/*.yaml.",
 	}
 	highSignalLogKeywords = []string{"http://", "https://", "payload", "responsecode", "errorcode", "timeout", "panic", "exception"}
@@ -135,7 +140,7 @@ func RenderText(rep *probe.Report) string {
 		b.WriteString("\nGAPS (unverified / incomplete):\n")
 		showSchemaTip := false
 		for _, g := range rep.Gaps {
-			if g.Reason == "no_workspace_config" || g.Reason == "query_errors" {
+			if g.Reason == "no_workspace_config" || g.Reason == "query_errors" || g.Reason == "yaml_validation_errors" {
 				showSchemaTip = true
 			}
 			fmt.Fprintf(&b, "  ! %s (%s) -> %s\n", g.Probe, g.Reason, g.Hint)
@@ -167,11 +172,17 @@ func RenderAIBundle(rep *probe.Report) (string, error) {
 
 	guidance := aiGuidance{Action: "setup_env_and_doctor", Steps: setupGuidanceSteps}
 	if len(rep.ProvidersUsed) > 0 {
-		action := "extend_workspace_if_incomplete"
-		if len(rep.Gaps) > 0 {
-			action = "fill_gaps_and_propose_yaml"
+		needsAutoFix := slices.ContainsFunc(rep.Gaps, func(g probe.Gap) bool {
+			return g.Reason == "yaml_validation_errors" || g.Reason == "query_errors" || g.Reason == "unreachable"
+		})
+		switch {
+		case needsAutoFix:
+			guidance = aiGuidance{Action: "auto_fix_config_and_retry", Steps: autoFixGuidanceSteps}
+		case len(rep.Gaps) > 0:
+			guidance = aiGuidance{Action: "fill_gaps_and_propose_yaml", Steps: extendGuidanceSteps}
+		default:
+			guidance = aiGuidance{Action: "extend_workspace_if_incomplete", Steps: extendGuidanceSteps}
 		}
-		guidance = aiGuidance{Action: action, Steps: extendGuidanceSteps}
 	}
 
 	return FormatJSON(aiBundle{
@@ -193,6 +204,27 @@ func RenderAIBundle(rep *probe.Report) (string, error) {
 }
 
 func compactStageData(stageName string, data map[string]any) map[string]any {
+	if queues, ok := data["queues"].([]probe.RabbitQueueInfo); ok {
+		var problem []probe.RabbitQueueInfo
+		healthy := 0
+		for _, q := range queues {
+			if (q.Consumers == 0 && q.MessagesReady > 0) || q.MessagesUnacked > 50 {
+				problem = append(problem, q)
+			} else {
+				healthy++
+			}
+		}
+		out := map[string]any{"healthy_queues": healthy}
+		if len(problem) > 0 {
+			if len(problem) > 15 {
+				out["problem_queues_total"] = len(problem)
+				problem = problem[:15]
+			}
+			out["queues"] = problem
+		}
+		return out
+	}
+
 	if jobs, ok := data["jobs"].([]probe.RundeckJobInfo); ok && strings.Contains(strings.ToLower(stageName), "rundeck") {
 		var problemJobs []probe.RundeckJobInfo
 		for _, j := range jobs {

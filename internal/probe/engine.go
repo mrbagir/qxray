@@ -92,6 +92,7 @@ func (e *Engine) Investigate(ctx context.Context, rawInput, workspaceHint string
 		},
 	}
 
+	e.appendLoadErrorGap(rep)
 	if !caps.Any() {
 		rep.Workspace = cmp.Or(strings.TrimSpace(workspaceHint), "generic")
 		rep.Gaps = append(rep.Gaps, Gap{
@@ -151,6 +152,7 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint string, lastM
 		Env:       e.backend.EnvName(),
 		Context:   ResolvedContext{TraceID: traceID, RawInput: traceID, LastWindowMinute: lastMinutes},
 	}
+	e.appendLoadErrorGap(rep)
 
 	wsHint := e.registry.ResolveWorkspace(workspaceHint, "", "", nil)
 	targetNS, targets := wsHint.ResolveK8sTargets(e.backend.EnvName(), e.backend.Namespace())
@@ -271,6 +273,7 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 		Workspace: wsName,
 		Context:   ResolvedContext{LastWindowMinute: lastMinutes},
 	}
+	e.appendLoadErrorGap(rep)
 
 	targetNS, targets := ws.ResolveK8sTargets(e.backend.EnvName(), e.backend.Namespace())
 	appName := strings.TrimSpace(appFilter)
@@ -406,8 +409,8 @@ func (e *Engine) runParallelStages(ctx context.Context, rep *Report, ws *Workspa
 		redisPrefixes = ws.RedisPrefixes
 	}
 
-	// Stages 3-5: Only run configured providers (zero-noise)
-	if only.want("rabbit") && caps.RabbitMQ {
+	// Stages 3-5: Only run configured providers (zero-noise; skip global RabbitMQ scan during check unless workspace filters or --only rabbit)
+	if only.want("rabbit") && caps.RabbitMQ && (len(queueFilters) > 0 || (len(only) > 0 && only["rabbit"])) {
 		goStage(g, &mu, rep, func() (StageResult, []Finding, *Gap) { return e.runRabbitProbe(gctx, queueFilters) })
 	}
 	if only.want("redis") && caps.Redis {
@@ -583,6 +586,17 @@ func appendLogTimeline(rep *Report, logs []LogEntry, limit int) {
 			Event:     l.Message,
 		})
 	}
+}
+
+func (e *Engine) appendLoadErrorGap(rep *Report) {
+	if e.registry == nil || len(e.registry.LoadErrors) == 0 {
+		return
+	}
+	rep.Gaps = append(rep.Gaps, Gap{
+		Probe:  "workspace.yaml",
+		Reason: "yaml_validation_errors",
+		Hint:   strings.Join(e.registry.LoadErrors, "; ") + " — Run 'qxray schema' for valid fields, update the YAML file, and verify with 'qxray validate <file>'.",
+	})
 }
 
 func sortStages(stages []StageResult) {

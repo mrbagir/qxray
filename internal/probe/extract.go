@@ -117,27 +117,43 @@ func resolveQueryParams(paramNames []string, rctx ResolvedContext) []any {
 	args := make([]any, 0, len(paramNames))
 	for _, p := range paramNames {
 		key := strings.ToLower(strings.TrimSpace(p))
+		forceText := false
+		if base, ok := strings.CutSuffix(key, "_text"); ok && base != "" {
+			key, forceText = base, true
+		} else if base, ok := strings.CutSuffix(key, "_str"); ok && base != "" {
+			key, forceText = base, true
+		}
+
+		var raw string
 		switch key {
 		case "id":
-			args = append(args, parseInt64OrStr(rctx.ID))
-		case "id_text":
-			args = append(args, rctx.ID)
+			raw = rctx.ID
 		case "raw_input", "input":
 			args = append(args, cmp.Or(strings.TrimSpace(rctx.RawInput), rctx.ID))
+			continue
 		case "trace_id":
 			args = append(args, rctx.TraceID)
+			continue
 		case "entity_type":
 			args = append(args, rctx.EntityType)
+			continue
 		case "last_minutes":
 			args = append(args, rctx.LastWindowMinute)
+			continue
 		default:
 			if rctx.Vars != nil {
 				if v, ok := rctx.Vars[key]; ok {
-					args = append(args, parseInt64OrStr(v))
-					continue
+					raw = v
 				}
 			}
-			args = append(args, parseInt64OrStr(rctx.ID))
+			if raw == "" {
+				raw = rctx.ID
+			}
+		}
+		if forceText {
+			args = append(args, raw)
+		} else {
+			args = append(args, parseInt64OrStr(raw))
 		}
 	}
 	return args

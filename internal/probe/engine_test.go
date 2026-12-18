@@ -402,3 +402,52 @@ func TestExtractRowError(t *testing.T) {
 		t.Fatalf("expected success json ignored, got %q", got)
 	}
 }
+
+func TestStrictYAMLKnownFieldsAndSurfaceLoadErrorGap(t *testing.T) {
+	cfgDir := t.TempDir()
+	wsDir := filepath.Join(cfgDir, "workspaces")
+	_ = os.MkdirAll(wsDir, 0o755)
+	brokenYAML := "name: legacy\nunknown_section:\n  deployments: [\"api\"]\n"
+	if err := os.WriteFile(filepath.Join(wsDir, "legacy.yaml"), []byte(brokenYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, err := LoadRegistry(cfgDir, "")
+	if err == nil || !strings.Contains(err.Error(), "unknown_section") {
+		t.Fatalf("expected strict KnownFields error mentioning unknown_section, got %v", err)
+	}
+
+	fb := &fakeBackend{env: "staging", ns: "staging", caps: Capabilities{K8s: true, Logs: true}}
+	rep := NewEngine(fb, reg).Investigate(context.Background(), "12345", "", false, nil)
+	if !slices.ContainsFunc(rep.Gaps, func(g Gap) bool {
+		return g.Reason == "yaml_validation_errors" && strings.Contains(g.Hint, "unknown_section")
+	}) {
+		t.Fatalf("expected yaml_validation_errors gap surfaced to report, got gaps=%+v", rep.Gaps)
+	}
+}
+
+func TestResolveQueryParamsTextSuffix(t *testing.T) {
+	rctx := ResolvedContext{ID: "9001", Vars: map[string]string{"customer_id": "777"}}
+	args := resolveQueryParams([]string{"id", "id_text", "customer_id", "customer_id_text"}, rctx)
+	if args[0] != int64(9001) || args[1] != "9001" || args[2] != int64(777) || args[3] != "777" {
+		t.Fatalf("unexpected resolved params: %#v", args)
+	}
+}
+
+func TestInvestigateSkipsUnfilteredRabbitMQAndCapsFindings(t *testing.T) {
+	reg, _ := LoadRegistry("", "")
+	fb := &fakeBackend{env: "staging", ns: "staging", caps: Capabilities{RabbitMQ: true, K8s: true, Logs: true}}
+	rep := NewEngine(fb, reg).Investigate(context.Background(), "12345", "", false, nil)
+	for _, st := range rep.Stages {
+		if strings.Contains(st.Name, "RabbitMQ") {
+			t.Fatalf("expected generic check without rabbitmq_queues to skip RabbitMQ stage, got %+v", rep.Stages)
+		}
+	}
+
+	// Explicit --only rabbit still runs RabbitMQ.
+	only, _ := ParseStageFilter("rabbit")
+	repOnly := NewEngine(fb, reg).Investigate(context.Background(), "12345", "", false, only)
+	if len(repOnly.Stages) != 1 || !strings.Contains(repOnly.Stages[0].Name, "RabbitMQ") {
+		t.Fatalf("expected --only rabbit to run RabbitMQ stage, got %+v", repOnly.Stages)
+	}
+}

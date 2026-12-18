@@ -528,7 +528,7 @@ func buildEngine(envFile, env, wsFlag, format string) (*config.Config, *provider
 		if reg.ResolveWorkspace(wsTrim, "", "", nil) == nil {
 			avail := cmp.Or(strings.Join(reg.AvailableWorkspaces(), ", "), "(none)")
 			if loadErr != nil {
-				return nil, nil, nil, fmt.Errorf("workspace %q not found or failed to load (available: %s)\n%v", wsTrim, avail, loadErr)
+				return nil, nil, nil, fmt.Errorf("workspace %q not found or failed to load (available: %s)\n%v\nTip: run 'qxray schema' for valid YAML fields, fix the file, and verify with 'qxray validate <file>'", wsTrim, avail, loadErr)
 			}
 			return nil, nil, nil, fmt.Errorf("workspace %q not found (available: %s; run 'qxray validate' to inspect)", wsTrim, avail)
 		}

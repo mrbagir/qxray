@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mrbagir/qxray/internal/config"
 	"github.com/mrbagir/qxray/internal/probe"
@@ -272,4 +274,56 @@ func TestBroadLogSearchDoesNotMaskAggregatorFailureWithEmptyK8sFallback(t *testi
 		t.Fatal("expected error surfacing Loki 504 instead of empty K8s sample")
 	}
 	_ = probe.SeverityOK
+}
+
+func TestK8sCircuitBreakerWithoutConsoleCreds(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "none"))
+	// Start and immediately close a server so dials fail fast with connection refused.
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := deadSrv.URL
+	deadSrv.Close()
+
+	c := NewK8sClient(config.EnvProfile{
+		Name:          "dev",
+		K8SServer:     deadURL,
+		K8SConsoleURL: "https://console.example.local", // set/derived, but NO user/password creds
+		K8SToken:      "tok-only",
+		K8SNamespace:  "dev",
+	})
+
+	if _, err := c.ListDeployments(context.Background(), "dev", nil, nil); err == nil {
+		t.Fatal("expected first call to fail")
+	}
+	if c.unreachableErr == nil {
+		t.Fatal("expected circuit breaker unreachableErr set when no console credentials exist")
+	}
+	start := time.Now()
+	if _, err := c.ListPods(context.Background(), "dev", nil); err == nil {
+		t.Fatal("expected second call short-circuited with error")
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("expected immediate short-circuit, took %v", time.Since(start))
+	}
+}
+
+func TestCoercePostgresArgOnEncodeErr(t *testing.T) {
+	t.Run("int64_to_text_oid25", func(t *testing.T) {
+		err := errors.New("failed to encode args[1]: unable to encode 1801501238157 into text format for text (OID 25): cannot find encode plan")
+		next, ok := coercePostgresArgOnEncodeErr(err, []any{int64(1), int64(1801501238157)})
+		if !ok || next[1] != "1801501238157" || next[0] != int64(1) {
+			t.Fatalf("expected args[1] coerced to string, got ok=%v next=%#v", ok, next)
+		}
+	})
+	t.Run("string_to_int8_oid20", func(t *testing.T) {
+		err := errors.New("failed to encode args[0]: unable to encode \"42001\" into binary format for int8 (OID 20)")
+		next, ok := coercePostgresArgOnEncodeErr(err, []any{"42001"})
+		if !ok || next[0] != int64(42001) {
+			t.Fatalf("expected args[0] coerced to int64, got ok=%v next=%#v", ok, next)
+		}
+	})
+	t.Run("unrelated_error_returns_false", func(t *testing.T) {
+		if _, ok := coercePostgresArgOnEncodeErr(errors.New("relation does not exist"), []any{int64(1)}); ok {
+			t.Fatal("expected false for unrelated error")
+		}
+	})
 }

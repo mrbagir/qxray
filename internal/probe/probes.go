@@ -163,18 +163,31 @@ func (e *Engine) runRabbitProbe(ctx context.Context, filters []string) (StageRes
 		return st, nil, gap
 	}
 
+	const maxRabbitFindings = 10
 	var findings []Finding
 	status := SeverityOK
+	extraIssues := 0
 	for _, q := range queues {
 		if q.Consumers == 0 && q.MessagesReady > 0 {
 			status = SeverityCrit
-			findings = append(findings, Finding{Severity: SeverityCrit, Category: "RABBITMQ", Message: fmt.Sprintf("Queue %s has %d ready message(s) with 0 active consumers.", q.Name, q.MessagesReady)})
+			if len(findings) < maxRabbitFindings {
+				findings = append(findings, Finding{Severity: SeverityCrit, Category: "RABBITMQ", Message: fmt.Sprintf("Queue %s has %d ready message(s) with 0 active consumers.", q.Name, q.MessagesReady)})
+			} else {
+				extraIssues++
+			}
 		} else if q.MessagesUnacked > 50 {
 			if status != SeverityCrit {
 				status = SeverityWarn
 			}
-			findings = append(findings, Finding{Severity: SeverityWarn, Category: "RABBITMQ", Message: fmt.Sprintf("Queue %s has %d unacknowledged messages.", q.Name, q.MessagesUnacked)})
+			if len(findings) < maxRabbitFindings {
+				findings = append(findings, Finding{Severity: SeverityWarn, Category: "RABBITMQ", Message: fmt.Sprintf("Queue %s has %d unacknowledged messages.", q.Name, q.MessagesUnacked)})
+			} else {
+				extraIssues++
+			}
 		}
+	}
+	if extraIssues > 0 {
+		findings = append(findings, Finding{Severity: status, Category: "RABBITMQ", Message: fmt.Sprintf("...and %d more queue(s) with 0 consumers or high unacked backlog.", extraIssues)})
 	}
 	return StageResult{
 		Name:       "3. RabbitMQ Queues",
