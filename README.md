@@ -14,7 +14,7 @@
 
 ## Install
 
-Requires **Go 1.24+** (pure Go, zero CGO):
+Requires **Go 1.26+** (pure Go, zero CGO):
 
 ```bash
 go install github.com/mrbagir/qxray@latest
@@ -52,6 +52,76 @@ qxray version
 | qxray stats --last 7d | Show local-only execution telemetry summary (no remote upload) |
 | qxray update --check | Check whether a newer commit is available on GitHub |
 | qxray update | Pull latest commit and reinstall the qxray binary |
+
+---
+
+## Example Output
+
+Terminal summary (`qxray check ORD-42001 --env staging -w orders`):
+
+```text
+=== QXRAY [ORD-42001] env=staging mode=check workspace=orders (412ms) ===
+VERDICT : [CRITICAL] 2 critical finding(s): orders.payment_attempts: error_message=gateway timeout
+SOURCES : direct:k8s, direct:k8s-logs, direct:postgres
+
+FINDINGS:
+  [CRIT] (WORKSPACE_DB) orders.payment_attempts: error_message=gateway timeout
+  [CRIT] (NETWORK) Upstream or downstream request timeout detected. Hint: Check target service latency, ingress/client timeouts, and downstream availability.
+
+STAGES:
+  - 1. Lookup DB               [OK  ] (48ms)  1 row(s) across 1 lookup queries (0 errors)
+  - 2. Workspace DB (orders)   [OK  ] (62ms)  2 total row(s) across 1 queries (0 errors)
+  - 6. Kubernetes & Logs       [OK  ] (295ms) 2 deployment(s), 2 pod(s) in namespace staging
+
+TIMELINE:
+  2026-01-15T09:12:01Z [orders.order_header] Matched lookup order_header (status=FAILED type=ORDER_PAY)
+  2026-01-15T09:12:04Z [order-api] level=ERROR | trace_id=trc-998877 | message=context deadline exceeded calling https://pay.internal/v1/charge
+```
+
+AI Evidence Bundle (`qxray check ORD-42001 --env staging -w orders --format ai`):
+
+```json
+{
+  "mode": "check",
+  "input": "ORD-42001",
+  "env": "staging",
+  "workspace": "orders",
+  "providers_used": ["direct:k8s", "direct:k8s-logs", "direct:postgres"],
+  "context": {
+    "id": "42001",
+    "raw_input": "ORD-42001",
+    "entity_type": "ORDER_PAY",
+    "trace_id": "trc-998877",
+    "vars": { "customer_id": "777" }
+  },
+  "verdict": {
+    "status": "CRITICAL",
+    "summary": "2 critical finding(s): orders.payment_attempts: error_message=gateway timeout"
+  },
+  "evidence": [
+    {
+      "name": "6. Kubernetes & Logs",
+      "status": "OK",
+      "data": {
+        "healthy_deployments": 2,
+        "healthy_pods": 2,
+        "matched_logs": [
+          {
+            "ts": "2026-01-15T09:12:04Z",
+            "pod": "order-api-7f8d9-xk2p1",
+            "level": "ERROR",
+            "message": "level=ERROR | trace_id=trc-998877 | message=context deadline exceeded calling https://pay.internal/v1/charge"
+          }
+        ]
+      }
+    }
+  ],
+  "ai_guidance": {
+    "action": "extend_workspace_if_incomplete",
+    "steps": ["..."]
+  }
+}
+```
 
 ---
 

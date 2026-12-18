@@ -22,7 +22,8 @@ import (
 	"github.com/mrbagir/qxray/internal/report"
 )
 
-const version = "1.0.0"
+// version is overridden at release build time via -ldflags "-X main.version=vX.Y.Z".
+var version = "dev"
 
 type silentExitError struct{ code int }
 

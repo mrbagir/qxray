@@ -53,16 +53,27 @@ func shortRev(rev string) string {
 	return cmp.Or(rev, "unknown")
 }
 
+func resolvedVersion() string {
+	if version != "" && version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return cmp.Or(version, "dev")
+}
+
 func formatVersion() string {
+	v := resolvedVersion()
 	rev, dirty := buildRevision()
 	if rev == "" {
-		return version
+		return v
 	}
 	s := shortRev(rev)
 	if dirty {
 		s += "-dirty"
 	}
-	return fmt.Sprintf("%s (%s)", version, s)
+	return fmt.Sprintf("%s (%s)", v, s)
 }
 
 func loadUpdateConfig(configDir string) updateConfig {
@@ -176,7 +187,7 @@ func runUpdate(args []string) error {
 	}
 
 	saveUpdateConfig(cfg.ConfigDir, updateConfig{Repo: repo, Branch: branch})
-	fmt.Printf("Updated qxray to %s (%s). Run 'qxray version' to verify.\n", version, shortRev(remoteRev))
+	fmt.Printf("Updated qxray to %s. Run 'qxray version' to verify.\n", shortRev(remoteRev))
 	return nil
 }
 
