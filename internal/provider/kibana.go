@@ -258,7 +258,7 @@ func (c *KibanaClient) searchIndex(ctx context.Context, index, textQuery string,
 			Namespace: firstNonEmpty(fmt.Sprint(src["namespace"]), c.profile.K8SNamespace),
 			App:       firstNonEmpty(fmt.Sprint(src["app"]), fmt.Sprint(src["service"]), fmt.Sprint(src["service_name"]), extractAppFromIndex(h.Index), fmt.Sprint(src["@log_name"])),
 			Pod:       firstNonEmpty(fmt.Sprint(src["pod_name"]), fmt.Sprint(src["hostname"])),
-			TraceID:   firstNonEmpty(fmt.Sprint(src["trace_id"]), fmt.Sprint(src["correlation_id"]), fmt.Sprint(src["process_id"])),
+			TraceID:   firstNonEmpty(fmt.Sprint(src["trace_id"]), fmt.Sprint(src["correlation_id"]), fmt.Sprint(src["process_id"]), extractTraceID(rawRedacted)),
 			Level:     lvl,
 			Message:   truncateStr(firstNonEmpty(rawRedacted, redact.Text(fmt.Sprint(src["message"]))), maxProviderLogChars),
 		})

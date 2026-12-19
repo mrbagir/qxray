@@ -409,3 +409,91 @@ func TestK8sFetchPodLogsAppliesUniformSafetyCeiling(t *testing.T) {
 		t.Fatalf("expected oversized line capped at safety ceiling %d+3, got %d", maxProviderLogChars, len(entries[1].Message))
 	}
 }
+
+func TestDetectLogLevelAndExtractTraceIDAcrossStyles(t *testing.T) {
+	levelCases := []struct {
+		name string
+		line string
+		want string
+	}{
+		{"slog_logfmt_error", `time=2026-12-19T07:00:00Z level=error msg="db down"`, "ERROR"},
+		{"logrus_lvl_err", `lvl=err msg="timeout"`, "ERROR"},
+		{"pino_numeric_50", `{"level":50,"time":1700000,"msg":"crash"}`, "ERROR"},
+		{"pino_numeric_40", `{"level":40,"time":1700000,"msg":"slow"}`, "WARN"},
+		{"pino_numeric_30_info", `{"level":30,"msg":"checking ERROR threshold"}`, "INFO"},
+		{"gcp_otel_severity", `{"severityText":"ERROR","body":"failed"}`, "ERROR"},
+		{"java_bracket_error", `2026-12-19 10:00:00 [ERROR] OrderController - NPE`, "ERROR"},
+		{"python_colon_warning", `WARNING:urllib3.connectionpool:Retrying`, "WARN"},
+		{"ansi_colored_error", "\x1b[31mERROR\x1b[0m failed to connect", "ERROR"},
+		{"go_panic_prefix", `panic: runtime error: nil pointer dereference`, "ERROR"},
+		{"false_positive_no_error", `2026-12-19 10:00:00 INFO completed with no error in 4ms`, "INFO"},
+		{"false_positive_json_info", `{"level":"info","error":null,"msg":"ok"}`, "INFO"},
+	}
+	for _, tc := range levelCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := detectLogLevel(tc.line); got != tc.want {
+				t.Fatalf("detectLogLevel(%q) = %q, want %q", tc.line, got, tc.want)
+			}
+		})
+	}
+
+	traceCases := []struct {
+		name string
+		line string
+		want string
+	}{
+		{"json_snake_case", `{"trace_id":"trc-snake-1"}`, "trc-snake-1"},
+		{"json_camel_case", `{"correlationId":"corr-camel-2"}`, "corr-camel-2"},
+		{"json_nested_otel", `{"trace":{"id":"4bf92f3577b34da6"}}`, "4bf92f3577b34da6"},
+		{"logfmt_x_request_id", `level=info x-request-id=req-logfmt-9 msg=ok`, "req-logfmt-9"},
+		{"null_skipped_to_next_id", `{"trace_id":"null","requestId":"req-real-7"}`, "req-real-7"},
+	}
+	for _, tc := range traceCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractTraceID(tc.line); got != tc.want {
+				t.Fatalf("extractTraceID(%q) = %q, want %q", tc.line, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestK8sFetchPodLogsPreservesMultilineStackTraceAndStripsANSI(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "none"))
+	body := strings.Join([]string{
+		"2026-12-19T07:00:00Z INFO startup complete",
+		"2026-12-19T07:00:00Z INFO listening on :8080",
+		"2026-12-19T07:00:00Z INFO ready",
+		"2026-12-19T07:00:01Z \x1b[31m[ERROR]\x1b[0m order-999 NullPointerException",
+		"2026-12-19T07:00:01Z \tat com.example.OrderService.charge(OrderService.java:42)",
+		"2026-12-19T07:00:01Z Caused by: java.io.IOException: connection reset",
+		"2026-12-19T07:00:02Z INFO next unrelated request",
+	}, "\n")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	c := NewK8sClient(config.EnvProfile{Name: "staging", K8SServer: srv.URL, K8SToken: "tok", K8SNamespace: "staging"})
+	entries, err := c.FetchPodLogs(context.Background(), "staging", "app-1", "", 600, 100, "order-999", false)
+	if err != nil {
+		t.Fatalf("FetchPodLogs failed: %v", err)
+	}
+	var joined []string
+	var errEntry probe.LogEntry
+	for _, e := range entries {
+		joined = append(joined, e.Message)
+		if strings.Contains(e.Message, "order-999") {
+			errEntry = e
+		}
+	}
+	allText := strings.Join(joined, "\n")
+	if strings.Contains(errEntry.Message, "\x1b[") || errEntry.Level != "ERROR" {
+		t.Fatalf("expected ANSI stripped and ERROR level, got %+v", errEntry)
+	}
+	if !strings.Contains(allText, "OrderService.java:42") || !strings.Contains(allText, "Caused by:") {
+		t.Fatalf("expected multiline stack trace lines preserved, got:\n%s", allText)
+	}
+	if strings.Contains(allText, "next unrelated request") {
+		t.Fatalf("expected post-stacktrace unrelated line excluded, got:\n%s", allText)
+	}
+}

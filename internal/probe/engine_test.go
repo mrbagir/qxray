@@ -546,3 +546,15 @@ func TestInvestigateSkipsUnfilteredK8sAndCapsFindings(t *testing.T) {
 		t.Fatalf("expected 11 capped K8s findings (10 + 1 summary), got %d", len(repOnly.Findings))
 	}
 }
+
+func TestClusterLogsNormalizesLeadingTimestampsAndUUIDs(t *testing.T) {
+	logs := []LogEntry{
+		{App: "api", Message: "2026-12-19 10:01:02.123 [req=4f8fe084-c01f-4723-8bfb-a9c54eca361d] ERROR db connection timeout order=990011"},
+		{App: "api", Message: "2026-12-19 10:02:15.987 [req=11111111-2222-3333-4444-555555555555] ERROR db connection timeout order=990022"},
+		{App: "api", Message: "2026-12-19 10:03:44.001 [req=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee] ERROR db connection timeout order=990033"},
+	}
+	clusters, _, _ := clusterLogs(logs)
+	if len(clusters) != 1 || clusters[0]["count"] != 3 {
+		t.Fatalf("expected 3 identical errors with different timestamps/UUIDs grouped into 1 cluster (count=3), got %+v", clusters)
+	}
+}

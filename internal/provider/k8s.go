@@ -354,6 +354,15 @@ func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container str
 	matchGrep := probe.CompileGrepMatcher(grep)
 	lines := strings.Split(string(raw), "\n")
 	includeIdx := make([]bool, len(lines))
+	includeStackAfter := func(startIdx, maxLines int) {
+		for s := startIdx + 1; s < len(lines) && s <= startIdx+maxLines; s++ {
+			_, body := splitK8sTimestamp(lines[s])
+			if !isStackTraceLine(body) {
+				break
+			}
+			includeIdx[s] = true
+		}
+	}
 	for i, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -365,9 +374,13 @@ func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container str
 		}
 		if matchGrep(line) {
 			includeIdx[i] = true
+			includeStackAfter(i, 12)
 			for j := max(0, i-5); j <= min(len(lines)-1, i+5); j++ {
 				if lvl := detectLogLevel(lines[j]); lvl == "ERROR" || lvl == "WARN" {
 					includeIdx[j] = true
+					if lvl == "ERROR" {
+						includeStackAfter(j, 8)
+					}
 					for k := max(0, j-2); k <= min(len(lines)-1, j+1); k++ {
 						includeIdx[k] = true
 					}
@@ -389,7 +402,7 @@ func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container str
 			continue
 		}
 		ts, body := splitK8sTimestamp(line)
-		redacted := redact.Text(body)
+		redacted := redact.Text(stripANSI(body))
 		entries = append(entries, probe.LogEntry{
 			Timestamp: ts,
 			Namespace: targetNS,
@@ -400,6 +413,21 @@ func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container str
 		})
 	}
 	return entries, nil
+}
+
+func isStackTraceLine(body string) bool {
+	if body == "" {
+		return false
+	}
+	if body[0] == '\t' || strings.HasPrefix(body, "  ") {
+		return true
+	}
+	trimmed := strings.TrimSpace(body)
+	return strings.HasPrefix(trimmed, "at ") ||
+		strings.HasPrefix(trimmed, "Caused by:") ||
+		strings.HasPrefix(trimmed, "File \"") ||
+		strings.HasPrefix(trimmed, "goroutine ") ||
+		strings.HasPrefix(trimmed, "... ")
 }
 
 func (c *K8sClient) fetchConfigMapData(ctx context.Context, ns, name string) map[string]string {

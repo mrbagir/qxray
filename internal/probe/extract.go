@@ -15,9 +15,13 @@ import (
 
 var (
 	entityIDExtractRe = regexp.MustCompile(`(?i)(?:order_?id|task_?id|entity_?id|payment_?id|job_?id)["':\s=]+([A-Za-z0-9_-]{4,32})`)
-	traceIDExtractRe  = regexp.MustCompile(`(?i)(?:trace_?id|correlation_?id|request_?id|process_?id)["':\s=]+([a-zA-Z0-9_-]{6,64})`)
+	traceIDExtractRe  = regexp.MustCompile(`(?i)(?:trace_?id|correlation_?id|request_?id|x-request-id|process_?id)["':\s=]+([a-zA-Z0-9_.-]{6,64})`)
 	uuidPatternRe     = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	digitsExtractRe   = regexp.MustCompile(`\d+`)
+	clusterTSRe       = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?`)
+	clusterUUIDRe     = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	clusterHexRe      = regexp.MustCompile(`(?i)\b[0-9a-f]{16,}\b`)
+	clusterLongNumRe  = regexp.MustCompile(`\b\d{5,}\b`)
 )
 
 // EscapeSQLStr safely escapes string literals for ClickHouse/SQL WHERE clauses.
@@ -388,7 +392,7 @@ func clusterLogs(logs []LogEntry) ([]map[string]any, []string, []string) {
 	traceSet := make(map[string]struct{})
 
 	for _, l := range logs {
-		sig := redact.Text(cmp.Or(strings.TrimSpace(l.App), strings.TrimSpace(l.Pod), "unknown") + ": " + l.Message)
+		sig := normalizeClusterSignature(redact.Text(cmp.Or(strings.TrimSpace(l.App), strings.TrimSpace(l.Pod), "unknown") + ": " + l.Message))
 		if len(sig) > 110 {
 			sig = sig[:110]
 		}
@@ -425,6 +429,15 @@ func clusterLogs(logs []LogEntry) ([]map[string]any, []string, []string) {
 		})
 	}
 	return clusters, slices.Sorted(maps.Keys(idSet)), slices.Sorted(maps.Keys(traceSet))
+}
+
+// normalizeClusterSignature masks variable timestamps, UUIDs, long hex tokens, and long numbers
+// so identical errors with different request IDs or leading timestamps group into a single cluster.
+func normalizeClusterSignature(s string) string {
+	s = clusterTSRe.ReplaceAllString(s, "<ts>")
+	s = clusterUUIDRe.ReplaceAllString(s, "<uuid>")
+	s = clusterHexRe.ReplaceAllString(s, "<hex>")
+	return clusterLongNumRe.ReplaceAllString(s, "<num>")
 }
 
 // selectRelevantLogs prioritizes ERROR/WARN lines and API error/URL lines over routine INFO lines
