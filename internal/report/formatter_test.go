@@ -135,3 +135,44 @@ func TestRenderAIBundleCompactsRabbitMQAndAutoFixGuidance(t *testing.T) {
 		t.Fatalf("expected problem queues capped at 15, got %d", got)
 	}
 }
+
+func TestAdaptiveLogBudget(t *testing.T) {
+	t.Run("few_logs_preserve_full_payload", func(t *testing.T) {
+		body := `{"inquiryId":"INQ-999","payload":"` + strings.Repeat("a", 2500) + `"}`
+		tl := compactTimeline([]probe.TimelineEvent{
+			{Source: "svc-a", Event: body},
+			{Source: "svc-b", Event: body},
+		})
+		if len(tl) != 2 || !strings.Contains(tl[0].Event, "INQ-999") || len(tl[0].Event) != len(body) {
+			t.Fatalf("expected 2-entry timeline to keep full %d-char payload, got len=%d", len(body), len(tl[0].Event))
+		}
+	})
+
+	t.Run("many_logs_scale_down_within_total_budget", func(t *testing.T) {
+		entries := make([]probe.LogEntry, 12)
+		for i := range entries {
+			entries[i] = probe.LogEntry{
+				App:     "svc",
+				Level:   "ERROR",
+				Message: strings.Repeat(string(rune('a'+i)), 3000),
+			}
+		}
+		got := compactMatchedLogs(entries)
+		if len(got) != 12 {
+			t.Fatalf("expected 12 entries, got %d", len(got))
+		}
+		// 12000 / 12 = 1000 chars + "..."
+		if len(got[0].Message) != 1003 {
+			t.Fatalf("expected each of 12 entries truncated to 1003 chars, got %d", len(got[0].Message))
+		}
+	})
+
+	t.Run("floor_and_ceiling_clamping", func(t *testing.T) {
+		if b := adaptiveCharBudget(1, aiLogTotalBudget, aiLogMinPerEntry, aiLogMaxPerEntry); b != aiLogMaxPerEntry {
+			t.Fatalf("expected maxPer %d for 1 entry, got %d", aiLogMaxPerEntry, b)
+		}
+		if b := adaptiveCharBudget(100, aiLogTotalBudget, aiLogMinPerEntry, aiLogMaxPerEntry); b != aiLogMinPerEntry {
+			t.Fatalf("expected minPer %d for 100 entries, got %d", aiLogMinPerEntry, b)
+		}
+	})
+}

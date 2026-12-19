@@ -127,8 +127,10 @@ func RenderText(rep *probe.Report) string {
 	}
 	if len(rep.Timeline) > 0 {
 		b.WriteString("\nTIMELINE:\n")
-		for _, ev := range rep.Timeline[:min(len(rep.Timeline), 15)] {
-			fmt.Fprintf(&b, "  %s [%s] %s\n", ev.Timestamp, ev.Source, ev.Event)
+		shown := rep.Timeline[:min(len(rep.Timeline), 15)]
+		perLine := adaptiveCharBudget(len(shown), textLogTotalBudget, textLogMinPerEntry, textLogMaxPerEntry)
+		for _, ev := range shown {
+			fmt.Fprintf(&b, "  %s [%s] %s\n", ev.Timestamp, ev.Source, truncateText(ev.Event, perLine))
 		}
 	}
 	if len(rep.ProvidersUsed) == 0 {
@@ -291,8 +293,38 @@ func compactStageData(stageName string, data map[string]any) map[string]any {
 		out["sample_logs"] = compactMatchedLogs(logs)
 		return out
 	}
+	if logs, ok := data["recent_sample"].([]probe.LogEntry); ok {
+		out := maps.Clone(data)
+		out["recent_sample"] = compactMatchedLogs(logs)
+		return out
+	}
 
 	return data
+}
+
+const (
+	aiLogTotalBudget   = 12000
+	aiLogMinPerEntry   = 300
+	aiLogMaxPerEntry   = 4000
+	textLogTotalBudget = 8000
+	textLogMinPerEntry = 240
+	textLogMaxPerEntry = 2000
+)
+
+// adaptiveCharBudget divides a total output budget evenly across count log entries,
+// clamped to [minPer, maxPer] so small log sets retain full payloads while large sets stay bounded.
+func adaptiveCharBudget(count, totalBudget, minPer, maxPer int) int {
+	if count <= 0 {
+		return maxPer
+	}
+	return min(max(totalBudget/count, minPer), maxPer)
+}
+
+func truncateText(s string, maxChars int) string {
+	if maxChars <= 0 || len(s) <= maxChars {
+		return s
+	}
+	return s[:maxChars] + "..."
 }
 
 func compactMatchedLogs(items []probe.LogEntry) []probe.LogEntry {
@@ -308,6 +340,13 @@ func compactMatchedLogs(items []probe.LogEntry) []probe.LogEntry {
 			l.Raw = ""
 		}
 		out = append(out, l)
+	}
+	budget := adaptiveCharBudget(len(out), aiLogTotalBudget, aiLogMinPerEntry, aiLogMaxPerEntry)
+	for i := range out {
+		out[i].Message = truncateText(out[i].Message, budget)
+		if out[i].Raw != "" {
+			out[i].Raw = truncateText(out[i].Raw, budget)
+		}
 	}
 	return out
 }
@@ -333,13 +372,14 @@ func compactTimeline(items []probe.TimelineEvent) []probe.TimelineEvent {
 			continue
 		}
 		seen[key] = true
-		if len(ev.Event) > 220 {
-			ev.Event = ev.Event[:220] + "..."
-		}
 		out = append(out, ev)
 		if len(out) >= 12 {
 			break
 		}
+	}
+	budget := adaptiveCharBudget(len(out), aiLogTotalBudget, aiLogMinPerEntry, aiLogMaxPerEntry)
+	for i := range out {
+		out[i].Event = truncateText(out[i].Event, budget)
 	}
 	return out
 }

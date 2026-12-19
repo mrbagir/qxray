@@ -252,8 +252,7 @@ func (c *KibanaClient) searchIndex(ctx context.Context, index, textQuery string,
 		src := h.Source
 		rawBytes, _ := json.Marshal(src)
 		rawRedacted := redact.Text(string(rawBytes))
-		msg := redact.Text(firstNonEmpty(formatLogFields(src, structuredLogFields, true), fmt.Sprint(src["message"])))
-		lvl := strings.ToUpper(firstNonEmpty(fmt.Sprint(src["level"]), detectLogLevel(msg)))
+		lvl := strings.ToUpper(firstNonEmpty(fmt.Sprint(src["level"]), detectLogLevel(rawRedacted)))
 		out = append(out, probe.LogEntry{
 			Timestamp: firstNonEmpty(fmt.Sprint(src["@timestamp"]), fmt.Sprint(src["timestamp"])),
 			Namespace: firstNonEmpty(fmt.Sprint(src["namespace"]), c.profile.K8SNamespace),
@@ -261,8 +260,7 @@ func (c *KibanaClient) searchIndex(ctx context.Context, index, textQuery string,
 			Pod:       firstNonEmpty(fmt.Sprint(src["pod_name"]), fmt.Sprint(src["hostname"])),
 			TraceID:   firstNonEmpty(fmt.Sprint(src["trace_id"]), fmt.Sprint(src["correlation_id"]), fmt.Sprint(src["process_id"])),
 			Level:     lvl,
-			Message:   truncateStr(msg, 600),
-			Raw:       truncateStr(rawRedacted, 2400),
+			Message:   truncateStr(firstNonEmpty(rawRedacted, redact.Text(fmt.Sprint(src["message"]))), maxProviderLogChars),
 		})
 	}
 	return out, result.Shards.Total, nil

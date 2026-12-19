@@ -133,16 +133,14 @@ func (c *LokiClient) queryRange(ctx context.Context, logQL string, minutes, limi
 			}
 			ts := formatLokiNanos(pair[0])
 			rawLine := redact.Text(pair[1])
-			msg, tid := extractLogSummaryAndTraceID(rawLine)
 			out = append(out, probe.LogEntry{
 				Timestamp: ts,
 				Namespace: ns,
 				App:       app,
 				Pod:       pod,
-				TraceID:   tid,
+				TraceID:   extractTraceID(rawLine),
 				Level:     firstNonEmpty(strings.ToUpper(stream.Stream["level"]), detectLogLevel(rawLine)),
-				Message:   truncateStr(compactJSONLog(msg), 600),
-				Raw:       truncateStr(rawLine, 2400),
+				Message:   truncateStr(rawLine, maxProviderLogChars),
 			})
 			if len(out) >= limit {
 				return out, nil

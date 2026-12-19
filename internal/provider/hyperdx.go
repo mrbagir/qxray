@@ -120,7 +120,8 @@ FORMAT JSON`, table, minutes, buildHyperDXWhere(ns, textQuery, apps), limit)
 	}
 	out := make([]probe.LogEntry, 0, len(parsed.Data))
 	for _, r := range parsed.Data {
-		msg := formatLogFields(r, clickhouseLogFields, false)
+		rawBytes, _ := json.Marshal(r)
+		msg := redact.Text(firstNonEmpty(fmt.Sprint(r["message"]), string(rawBytes)))
 		out = append(out, probe.LogEntry{
 			Timestamp: firstNonEmpty(fmt.Sprint(r["timestamp"])),
 			Namespace: firstNonEmpty(fmt.Sprint(r["namespace"])),
@@ -128,7 +129,7 @@ FORMAT JSON`, table, minutes, buildHyperDXWhere(ns, textQuery, apps), limit)
 			Pod:       firstNonEmpty(fmt.Sprint(r["pod_name"])),
 			TraceID:   firstNonEmpty(fmt.Sprint(r["trace_id"])),
 			Level:     strings.ToUpper(firstNonEmpty(fmt.Sprint(r["level"]), detectLogLevel(msg))),
-			Message:   truncateStr(redact.Text(msg), 450),
+			Message:   truncateStr(msg, maxProviderLogChars),
 		})
 	}
 	return out, nil
@@ -265,16 +266,14 @@ func (c *HyperDXClient) queryHyperDX(ctx context.Context, ns, textQuery string, 
 	out := make([]probe.LogEntry, 0, len(rows))
 	for _, r := range rows {
 		rawLog := redact.Text(firstNonEmpty(fmt.Sprint(r["log"]), fmt.Sprint(r["body"]), fmt.Sprint(r["message"])))
-		msg, tid := extractLogSummaryAndTraceID(rawLog)
 		out = append(out, probe.LogEntry{
 			Timestamp: firstNonEmpty(fmt.Sprint(r["timestamp"]), fmt.Sprint(r["ts"])),
 			Namespace: firstNonEmpty(fmt.Sprint(r["namespace"])),
 			App:       firstNonEmpty(fmt.Sprint(r["app"]), fmt.Sprint(r["service"])),
 			Pod:       firstNonEmpty(fmt.Sprint(r["pod_name"])),
-			TraceID:   tid,
+			TraceID:   extractTraceID(rawLog),
 			Level:     detectLogLevel(rawLog),
-			Message:   truncateStr(msg, 600),
-			Raw:       truncateStr(rawLog, 2400),
+			Message:   truncateStr(rawLog, maxProviderLogChars),
 		})
 	}
 	return out, nil

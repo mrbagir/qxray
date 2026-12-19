@@ -12,32 +12,15 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/mrbagir/qxray/internal/redact"
 )
+
+// maxProviderLogChars is the uniform OOM safety ceiling applied by all log providers.
+// Display/AI truncation is handled centrally by the report formatter using an adaptive total budget.
+const maxProviderLogChars = 8192
 
 func basicAuthHeader(user, pass string) string {
 	return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
 }
-
-type logFieldSpec struct {
-	key string
-	cap int
-}
-
-var (
-	structuredLogFields = []logFieldSpec{
-		{"level", 16}, {"caller", 60}, {"message", 220}, {"msg", 220},
-		{"error", 280}, {"response_code", 32}, {"response", 320}, {"trace_id", 64}, {"process_id", 64}, {"request", 200},
-	}
-	hyperdxJSONFields = []logFieldSpec{
-		{"level", 260}, {"trace_id", 260}, {"process_id", 260}, {"message", 260}, {"msg", 260},
-		{"error", 260}, {"response", 260}, {"request", 260},
-	}
-	clickhouseLogFields = []logFieldSpec{
-		{"level", 180}, {"trace_id", 180}, {"message", 180}, {"request", 180}, {"response", 180},
-	}
-)
 
 func newHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
@@ -110,43 +93,14 @@ func detectLogLevel(msg string) string {
 	}
 }
 
-func formatLogFields(m map[string]any, fields []logFieldSpec, boostMessageURLs bool) string {
-	parts := make([]string, 0, len(fields))
-	for _, f := range fields {
-		v := m[f.key]
-		if v == nil {
-			continue
-		}
-		s := strings.TrimSpace(fmt.Sprint(v))
-		if s == "" || s == "<nil>" || (boostMessageURLs && s == "{}") {
-			continue
-		}
-		capLen := f.cap
-		if boostMessageURLs && f.key == "message" && (strings.Contains(s, "http://") || strings.Contains(s, "https://")) && capLen < 360 {
-			capLen = 360
-		}
-		parts = append(parts, fmt.Sprintf("%s=%s", f.key, truncateStr(redact.Text(s), capLen)))
-	}
-	return strings.Join(parts, " | ")
-}
-
-// compactJSONLog strips repetitive JSON boilerplate and orders error/response fields before request.
-func compactJSONLog(raw string) string {
+// extractTraceID pulls a trace/correlation/request/process ID from a JSON log line without stripping fields.
+func extractTraceID(raw string) string {
 	if !strings.HasPrefix(strings.TrimSpace(raw), "{") {
-		return raw
+		return ""
 	}
 	var m map[string]any
 	if json.Unmarshal([]byte(raw), &m) != nil {
-		return raw
+		return ""
 	}
-	return firstNonEmpty(formatLogFields(m, structuredLogFields, true), raw)
-}
-
-func extractLogSummaryAndTraceID(raw string) (string, string) {
-	var m map[string]any
-	if json.Unmarshal([]byte(raw), &m) != nil {
-		return raw, ""
-	}
-	tid := firstNonEmpty(fmt.Sprint(m["trace_id"]), fmt.Sprint(m["correlation_id"]), fmt.Sprint(m["request_id"]), fmt.Sprint(m["process_id"]))
-	return firstNonEmpty(formatLogFields(m, hyperdxJSONFields, false), raw), tid
+	return firstNonEmpty(fmt.Sprint(m["trace_id"]), fmt.Sprint(m["correlation_id"]), fmt.Sprint(m["request_id"]), fmt.Sprint(m["process_id"]))
 }
