@@ -165,7 +165,11 @@ func (c *Chain) BroadLogSearch(ctx context.Context, ns, textQuery string, apps [
 		}
 	}
 
+	explicitPref := c.Profile.PreferredLogSource != ""
+	wantMatch := strings.TrimSpace(textQuery) != "" && !explicitPref
+
 	var tried []string
+	var emptyTried []string
 	for _, kind := range order {
 		switch kind {
 		case "loki":
@@ -175,7 +179,11 @@ func (c *Chain) BroadLogSearch(ctx context.Context, ns, textQuery string, apps [
 			entries, err := c.Loki.Query(ctx, ns, textQuery, apps, minutes, limit)
 			if err == nil {
 				c.recordUsed("loki:logs")
-				return entries, "loki:logs", nil
+				if len(entries) > 0 || !wantMatch {
+					return entries, "loki:logs", nil
+				}
+				emptyTried = append(emptyTried, "loki:logs")
+				continue
 			}
 			tried = append(tried, "loki: "+err.Error())
 
@@ -186,7 +194,11 @@ func (c *Chain) BroadLogSearch(ctx context.Context, ns, textQuery string, apps [
 			entries, prov, err := c.HyperDX.Query(ctx, ns, textQuery, apps, minutes, limit)
 			if err == nil {
 				c.recordUsed(prov)
-				return entries, prov, nil
+				if len(entries) > 0 || !wantMatch {
+					return entries, prov, nil
+				}
+				emptyTried = append(emptyTried, prov)
+				continue
 			}
 			tried = append(tried, "hyperdx: "+err.Error())
 
@@ -201,7 +213,11 @@ func (c *Chain) BroadLogSearch(ctx context.Context, ns, textQuery string, apps [
 					prov = "elastic:logs"
 				}
 				c.recordUsed(prov)
-				return entries, prov, nil
+				if len(entries) > 0 || !wantMatch {
+					return entries, prov, nil
+				}
+				emptyTried = append(emptyTried, prov)
+				continue
 			}
 			tried = append(tried, "kibana/elastic: "+err.Error())
 
@@ -209,18 +225,28 @@ func (c *Chain) BroadLogSearch(ctx context.Context, ns, textQuery string, apps [
 			if !c.K8s.Configured() {
 				continue
 			}
+			// Avoid pulling an arbitrary 5-pod sample when an external aggregator already responded with 0 matches and no apps were specified.
+			if len(emptyTried) > 0 && len(apps) == 0 {
+				continue
+			}
 			if entries, prov, ok := c.fallbackK8sBroadLogs(ctx, ns, apps, textQuery, minutes); ok {
-				// Do not mask an upstream aggregator failure with an empty 5-pod sample.
-				if len(entries) > 0 || len(tried) == 0 {
+				if len(entries) > 0 || (len(tried) == 0 && len(emptyTried) == 0) {
 					return entries, prov, nil
 				}
-				tried = append(tried, "k8s sample pods: 0 matches")
+				if len(emptyTried) > 0 {
+					emptyTried = append(emptyTried, prov)
+				} else {
+					tried = append(tried, "k8s sample pods: 0 matches")
+				}
 			} else {
 				tried = append(tried, "k8s: unavailable")
 			}
 		}
 	}
 
+	if len(emptyTried) > 0 {
+		return []probe.LogEntry{}, strings.Join(emptyTried, ","), nil
+	}
 	if len(tried) > 0 {
 		return nil, "", fmt.Errorf("no log provider reachable (%s)", strings.Join(tried, "; "))
 	}

@@ -8,10 +8,11 @@ When the user asks to investigate an incident, entity ID, trace ID, or service e
    - Entity / ID / reference: `qxray check <id|ref> --env <env> [-w <workspace>] [--only stages] --format ai`
    - Trace / correlation / UUID: `qxray trace <trace_id> --env <env> --last 3h --format ai` (widen to `24h` / `7d` if empty)
    - Recent errors or log search: `qxray recent --last 30m --env <env> [-w <workspace>|--app <svc>] [--grep <pattern>] --format ai`
+   - Ad-hoc read-only SQL comparison: `qxray query "<SELECT ...>" --env <env> [--db <alias>] [--limit 50] --format ai`
    - Pass `-p` (`--previous`) to inspect previous terminated container logs on crashloops.
 
 2. **Handle unconfigured environments first**:
-   - If `providers_used` is empty, run `qxray doctor --env <env>` first.
+   - If `providers_used` is empty, run `qxray doctor --env <env>` (or `qxray doctor --all`) first.
    - Do **not** create or edit workspace YAML files until at least one provider is reachable.
    - Guide the user to configure `.env` (or run `qxray setup` in an interactive terminal) with mode `0600` and single-quoted values. Never print raw secrets or passwords.
 

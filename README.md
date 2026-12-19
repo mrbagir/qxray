@@ -47,6 +47,7 @@ qxray version
 | qxray recent --last 30m --env \<env> | Scan recent errors/warnings across the active environment |
 | qxray recent --last 1h -w \<workspace> --env \<env> | Scan live Kubernetes pod logs and curated recent_queries for a workspace |
 | qxray recent --last 1h --app \<deployment> --grep \<pattern> --env \<env> | Fast log-only search with case-insensitive regex or OR alternation (a\|b) |
+| qxray query "\<SELECT ...>" --env \<env> --db \<alias> | Run an ad-hoc strictly read-only SQL query (auto-redacted, max 500 rows) |
 | qxray schema | Print workspace, preset, and incident rule YAML templates |
 | qxray validate | Validate ./.qxray.yaml, presets, workspaces, and rules (enforces read-only SQL) |
 | qxray validate \<file> | Validate a specific YAML file |

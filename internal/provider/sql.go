@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -68,20 +69,33 @@ func (c *SQLClient) Ping(ctx context.Context, dbAlias string) error {
 }
 
 func (c *SQLClient) Query(ctx context.Context, dbAlias, sqlText string, args ...any) (*probe.QueryResult, error) {
+	tctx, cancel := context.WithTimeout(ctx, defaultQueryTimeout)
+	defer cancel()
+	return c.QueryWithLimit(tctx, dbAlias, sqlText, maxRowsReturned, args...)
+}
+
+// QueryWithLimit runs a strictly read-only SQL query and caps returned rows to maxRows.
+func (c *SQLClient) QueryWithLimit(ctx context.Context, dbAlias, sqlText string, maxRows int, args ...any) (*probe.QueryResult, error) {
 	if err := probe.ValidateReadOnlySQL(sqlText); err != nil {
 		return nil, fmt.Errorf("sqlguard rejected query: %w", err)
 	}
 	driver, dsn, displayName := c.profile.ResolveDB(dbAlias)
 	if dsn == "" {
-		return nil, fmt.Errorf("sql database not configured for env %s", c.profile.Name)
+		return nil, fmt.Errorf("sql database not configured for env %s (db=%s)", c.profile.Name, cmp.Or(strings.TrimSpace(dbAlias), "default"))
 	}
-	tctx, cancel := context.WithTimeout(ctx, defaultQueryTimeout)
-	defer cancel()
+	if maxRows <= 0 {
+		maxRows = maxRowsReturned
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultQueryTimeout)
+		defer cancel()
+	}
 
 	if driver == "mysql" {
-		return queryMySQL(tctx, dsn, displayName, sqlText, args...)
+		return queryMySQL(ctx, dsn, displayName, sqlText, maxRows, args...)
 	}
-	return queryPostgres(tctx, dsn, displayName, sqlText, args...)
+	return queryPostgres(ctx, dsn, displayName, sqlText, maxRows, args...)
 }
 
 // ListTables returns up to limit non-system table names for read-only discovery (`qxray discover`).
@@ -110,7 +124,7 @@ func (c *SQLClient) ListTables(ctx context.Context, dbAlias string, limit int) (
 	return tables, nil
 }
 
-func queryPostgres(ctx context.Context, dsn, displayName, sqlText string, args ...any) (*probe.QueryResult, error) {
+func queryPostgres(ctx context.Context, dsn, displayName, sqlText string, maxRows int, args ...any) (*probe.QueryResult, error) {
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		return nil, err
@@ -145,7 +159,12 @@ func queryPostgres(ctx context.Context, dsn, displayName, sqlText string, args .
 	}
 
 	outRows := make([]map[string]any, 0)
-	for rows.Next() && len(outRows) < maxRowsReturned {
+	truncated := false
+	for rows.Next() {
+		if len(outRows) >= maxRows {
+			truncated = true
+			break
+		}
 		vals, err := rows.Values()
 		if err != nil {
 			return nil, err
@@ -160,14 +179,15 @@ func queryPostgres(ctx context.Context, dsn, displayName, sqlText string, args .
 		return nil, err
 	}
 	return &probe.QueryResult{
-		Columns:  cols,
-		Rows:     outRows,
-		RowCount: len(outRows),
-		Provider: "direct:postgres:" + displayName,
+		Columns:   cols,
+		Rows:      outRows,
+		RowCount:  len(outRows),
+		Truncated: truncated,
+		Provider:  "direct:postgres:" + displayName,
 	}, nil
 }
 
-func queryMySQL(ctx context.Context, dsn, displayName, sqlText string, args ...any) (*probe.QueryResult, error) {
+func queryMySQL(ctx context.Context, dsn, displayName, sqlText string, maxRows int, args ...any) (*probe.QueryResult, error) {
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return nil, err
@@ -186,7 +206,12 @@ func queryMySQL(ctx context.Context, dsn, displayName, sqlText string, args ...a
 		return nil, err
 	}
 	outRows := make([]map[string]any, 0)
-	for rows.Next() && len(outRows) < maxRowsReturned {
+	truncated := false
+	for rows.Next() {
+		if len(outRows) >= maxRows {
+			truncated = true
+			break
+		}
 		rawVals := make([]any, len(cols))
 		scanPtrs := make([]any, len(cols))
 		for i := range rawVals {
@@ -205,10 +230,11 @@ func queryMySQL(ctx context.Context, dsn, displayName, sqlText string, args ...a
 		return nil, err
 	}
 	return &probe.QueryResult{
-		Columns:  cols,
-		Rows:     outRows,
-		RowCount: len(outRows),
-		Provider: "direct:mysql:" + displayName,
+		Columns:   cols,
+		Rows:      outRows,
+		RowCount:  len(outRows),
+		Truncated: truncated,
+		Provider:  "direct:mysql:" + displayName,
 	}, nil
 }
 

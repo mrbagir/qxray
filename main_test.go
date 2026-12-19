@@ -3,8 +3,11 @@ package main
 import (
 	"flag"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/mrbagir/qxray/internal/probe"
 )
 
 func TestReorderFlags(t *testing.T) {
@@ -131,4 +134,44 @@ func TestRunDoctorAllWithEnvRejected(t *testing.T) {
 	if err := runDoctor([]string{"--all", "--env", "dev"}); err == nil {
 		t.Fatal("expected error when combining --all and --env")
 	}
+}
+
+func TestRunQueryGuardsAndFormatting(t *testing.T) {
+	t.Run("write_sql_rejected", func(t *testing.T) {
+		if err := runQuery([]string{"DELETE FROM orders WHERE id = 1"}); err == nil || !strings.Contains(err.Error(), "read-only") {
+			t.Fatalf("expected read-only rejection, got %v", err)
+		}
+	})
+	t.Run("invalid_limit_rejected", func(t *testing.T) {
+		if err := runQuery([]string{"--limit", "0", "SELECT 1"}); err == nil {
+			t.Fatal("expected error for --limit 0")
+		}
+		if err := runQuery([]string{"--limit", "501", "SELECT 1"}); err == nil {
+			t.Fatal("expected error for --limit 501")
+		}
+	})
+	t.Run("table_and_record_formatting", func(t *testing.T) {
+		res := &probe.QueryResult{
+			Columns:   []string{"id", "status"},
+			Rows:      []map[string]any{{"id": 42, "status": "FAILED"}},
+			RowCount:  1,
+			Truncated: true,
+			Provider:  "direct:postgres:app",
+		}
+		txt := formatQueryText("dev", "default", res, 12)
+		if !strings.Contains(txt, "(truncated)") || !strings.Contains(txt, "FAILED") {
+			t.Fatalf("unexpected table text: %s", txt)
+		}
+
+		wide := &probe.QueryResult{
+			Columns:  []string{"c1", "c2", "c3", "c4", "c5", "c6", "c7"},
+			Rows:     []map[string]any{{"c1": 1, "c2": 2, "c3": 3, "c4": 4, "c5": 5, "c6": 6, "c7": "seven"}},
+			RowCount: 1,
+			Provider: "direct:postgres:app",
+		}
+		wideTxt := formatQueryText("dev", "default", wide, 5)
+		if !strings.Contains(wideTxt, "--- row 1 ---") || !strings.Contains(wideTxt, "c7: seven") {
+			t.Fatalf("unexpected wide record text: %s", wideTxt)
+		}
+	})
 }

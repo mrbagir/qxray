@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeBackend struct {
@@ -449,5 +450,31 @@ func TestInvestigateSkipsUnfilteredRabbitMQAndCapsFindings(t *testing.T) {
 	repOnly := NewEngine(fb, reg).Investigate(context.Background(), "12345", "", false, only)
 	if len(repOnly.Stages) != 1 || !strings.Contains(repOnly.Stages[0].Name, "RabbitMQ") {
 		t.Fatalf("expected --only rabbit to run RabbitMQ stage, got %+v", repOnly.Stages)
+	}
+}
+
+func TestEngineRecentGrepEmptyReturnsIncompleteWithScannedPods(t *testing.T) {
+	reg, _ := LoadRegistry("", "")
+	recentStart := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+	fb := &fakeBackend{
+		env:  "staging",
+		ns:   "staging",
+		caps: Capabilities{K8s: true, Logs: true},
+		logs: nil,
+		pods: []K8sPodInfo{
+			{Name: "payments-api-abc", Phase: "Running", Ready: true, StartedAt: recentStart, Age: "2m"},
+		},
+	}
+	rep := NewEngine(fb, reg).Recent(context.Background(), 60, "", "payments-api", "missing-trace-uuid", 500, false)
+	if rep.Verdict.Status != "INCOMPLETE" {
+		t.Fatalf("expected INCOMPLETE verdict for 0-match recent --grep, got %+v", rep.Verdict)
+	}
+	if !slices.ContainsFunc(rep.Gaps, func(g Gap) bool {
+		return g.Reason == "no_logs_found" && strings.Contains(g.Hint, "possible restart/deploy")
+	}) {
+		t.Fatalf("expected no_logs_found gap mentioning recent pod start, got gaps=%+v", rep.Gaps)
+	}
+	if len(rep.Stages) == 0 || rep.Stages[0].Data["scanned_pods"] == nil {
+		t.Fatalf("expected scanned_pods in stage data, got %+v", rep.Stages)
 	}
 }

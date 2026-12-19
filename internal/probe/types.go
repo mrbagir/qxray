@@ -80,6 +80,8 @@ type K8sPodInfo struct {
 	Phase      string   `json:"phase"`
 	Ready      bool     `json:"ready"`
 	Restarts   int      `json:"restarts"`
+	StartedAt  string   `json:"started_at,omitempty"`
+	Age        string   `json:"age,omitempty"`
 	GitCommit  string   `json:"git_commit,omitempty"`
 	Containers []string `json:"-"`
 }
@@ -148,10 +150,11 @@ type Gap struct {
 }
 
 type QueryResult struct {
-	Columns  []string         `json:"columns"`
-	Rows     []map[string]any `json:"rows"`
-	RowCount int              `json:"row_count"`
-	Provider string           `json:"provider"`
+	Columns   []string         `json:"columns"`
+	Rows      []map[string]any `json:"rows"`
+	RowCount  int              `json:"row_count"`
+	Truncated bool             `json:"truncated,omitempty"`
+	Provider  string           `json:"provider"`
 }
 
 type LogEntry struct {

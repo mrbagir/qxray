@@ -46,6 +46,8 @@ func main() {
 		err = runTrace(args)
 	case "recent":
 		err = runRecent(args)
+	case "query":
+		err = runQuery(args)
 	case "discover":
 		err = runDiscover(args)
 	case "doctor":
@@ -139,7 +141,7 @@ func runProbeCmd(cmd string, cf commonFlags, timeout time.Duration, rawTarget st
 	_, _ = report.SaveHistory(cfg.ConfigDir, rep.RunID, rep)
 	outBytes, pErr := printReport(rep, cf.format)
 	meta.K8sRoute = chain.K8s.ActiveRoute()
-	report.RecordReport(cfg.ConfigDir, version, cmd, cf.format, cf.workspace, rawTarget, cf.previous, meta, rep, outBytes)
+	report.RecordReport(cfg.ConfigDir, formatVersion(), cmd, cf.format, cf.workspace, rawTarget, cf.previous, meta, rep, outBytes)
 	return pErr
 }
 
@@ -166,7 +168,7 @@ func runCheck(args []string) error {
 	}
 	if strings.ContainsAny(input, " \t\n\r") {
 		_ = report.RecordExecution(config.DefaultConfigDir(), report.ExecutionEvent{
-			Version:    version,
+			Version:    formatVersion(),
 			Command:    "check",
 			Env:        cmp.Or(cf.env, "default"),
 			Format:     cf.format,
@@ -288,7 +290,7 @@ func runDoctor(args []string) error {
 	if !reachable {
 		exitCode = 1
 	}
-	report.RecordDoctor(cfg.ConfigDir, version, cf.format, chain.Profile.Name, chain.K8s.ActiveRoute(), checks, time.Since(start).Milliseconds(), exitCode)
+	report.RecordDoctor(cfg.ConfigDir, formatVersion(), cf.format, chain.Profile.Name, chain.K8s.ActiveRoute(), checks, time.Since(start).Milliseconds(), exitCode)
 
 	if cf.format == "json" {
 		payload := map[string]any{"env_file": cfg.EnvFile, "local_workspace": localWS, "env": chain.Profile.Name, "checks": checks}
@@ -367,7 +369,7 @@ func runDoctorAll(cfg *config.Config, format, localWS, localWSErr string) error 
 		} else {
 			ec = 1
 		}
-		report.RecordDoctor(cfg.ConfigDir, version, format, res.Env, routes[i], res.Checks, durations[i], ec)
+		report.RecordDoctor(cfg.ConfigDir, formatVersion(), format, res.Env, routes[i], res.Checks, durations[i], ec)
 		for _, c := range res.Checks {
 			if !c.Configured {
 				skipCount++
@@ -501,7 +503,7 @@ func runValidate(args []string) (err error) {
 	defer func() {
 		valid := err == nil
 		ev := report.ExecutionEvent{
-			Version: version, Command: "validate", Workspace: wsName,
+			Version: formatVersion(), Command: "validate", Workspace: wsName,
 			DurationMs: time.Since(start).Milliseconds(), ValidateKind: valKind, ValidateValid: &valid,
 		}
 		if err != nil {
@@ -786,6 +788,7 @@ Usage:
   qxray check <id|ref>      [--env <env>] [-w workspace] [--only stages] [-p] [--format text|json|ai] [--env-file path]
   qxray trace <trace_id>    [--last 3h|24h|7d] [--env <env>] [-w workspace] [--format text|json|ai] [--env-file path]
   qxray recent              [--last 10m|1h|1d] [--grep pattern] [--tail N] [-w workspace] [--app service] [-p] [--env <env>] [--format text|json|ai] [--env-file path]
+  qxray query "<SELECT>"    [--env <env>] [--db alias] [--limit 50] [--format text|json|ai] [--env-file path]
   qxray discover            [--env <env>] [--ns namespace] [--format text|json] [--env-file path]
   qxray doctor              [--env <env> | --all] [--format text|json] [--env-file path]
   qxray setup               [--env <env>] [--env-file path] Interactive .env setup wizard (masked secrets, mode 0600)

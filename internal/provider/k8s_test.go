@@ -327,3 +327,63 @@ func TestCoercePostgresArgOnEncodeErr(t *testing.T) {
 		}
 	})
 }
+
+func TestBroadLogSearchAutoFallbacksOnEmptyMatch(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "none"))
+	lokiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"success","data":{"result":[]}}`))
+	}))
+	defer lokiSrv.Close()
+
+	esSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"hits":{"hits":[{"_index":"app-staging-2026","_source":{"@timestamp":"2026-12-19T00:00:00Z","message":"ERROR trace-hit-123 failed"}}]}}`))
+	}))
+	defer esSrv.Close()
+
+	t.Run("falls_back_when_first_provider_returns_zero", func(t *testing.T) {
+		ch := NewChain(config.EnvProfile{
+			Name:       "staging",
+			LokiURL:    lokiSrv.URL,
+			ElasticURL: esSrv.URL,
+		})
+		entries, prov, err := ch.BroadLogSearch(context.Background(), "staging", "trace-hit-123", nil, 60, 20)
+		if err != nil {
+			t.Fatalf("BroadLogSearch error: %v", err)
+		}
+		if prov != "elastic:logs" || len(entries) != 1 {
+			t.Fatalf("expected fallback to elastic:logs with 1 entry, got prov=%q len=%d", prov, len(entries))
+		}
+	})
+
+	t.Run("respects_explicit_log_provider_override", func(t *testing.T) {
+		ch := NewChain(config.EnvProfile{
+			Name:               "staging",
+			LokiURL:            lokiSrv.URL,
+			ElasticURL:         esSrv.URL,
+			PreferredLogSource: "loki",
+		})
+		entries, prov, err := ch.BroadLogSearch(context.Background(), "staging", "trace-hit-123", nil, 60, 20)
+		if err != nil {
+			t.Fatalf("BroadLogSearch error: %v", err)
+		}
+		if prov != "loki:logs" || len(entries) != 0 {
+			t.Fatalf("expected explicit loki:logs with 0 entries, got prov=%q len=%d", prov, len(entries))
+		}
+	})
+}
+
+func TestFormatPodAge(t *testing.T) {
+	now := time.Now().UTC()
+	if got := formatPodAge(now.Add(-35 * time.Second).Format(time.RFC3339)); !strings.HasSuffix(got, "s") {
+		t.Fatalf("expected seconds suffix, got %q", got)
+	}
+	if got := formatPodAge(now.Add(-5 * time.Minute).Format(time.RFC3339)); got != "5m" {
+		t.Fatalf("expected 5m, got %q", got)
+	}
+	if got := formatPodAge(now.Add(-72 * time.Hour).Format(time.RFC3339)); got != "3d" {
+		t.Fatalf("expected 3d, got %q", got)
+	}
+	if got := formatPodAge("not-a-timestamp"); got != "" {
+		t.Fatalf("expected empty string on invalid timestamp, got %q", got)
+	}
+}

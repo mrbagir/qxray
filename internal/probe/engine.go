@@ -318,6 +318,12 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 
 		st := SeverityOK
 		var findings []Finding
+		var gap *Gap
+		stageData := map[string]any{
+			"clusters":            clusters,
+			"extracted_ids":       ids,
+			"extracted_trace_ids": traces,
+		}
 		if len(matched) > 0 {
 			st = SeverityWarn
 			if len(clusters) > 0 {
@@ -331,6 +337,29 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 					Message:  fmt.Sprintf("%d %s (of %d lines) in the last %dm; top cluster (%vx): %v", len(matched), label, len(logs), lastMinutes, clusters[0]["count"], clusters[0]["signature"]),
 				})
 			}
+		} else if grepStr != "" {
+			st = SeverityWarn
+			hint := fmt.Sprintf("No logs matched grep=%q in the last %dm via %s. Try widening --last (e.g. 24h or 7d), adding -p (--previous), or checking another log provider.", grepStr, lastMinutes, prov)
+			if caps.K8s && len(targets) > 0 {
+				filters := make([]string, 0, len(targets))
+				for _, t := range targets {
+					if t.Deployment != "" {
+						filters = append(filters, t.Deployment)
+					}
+				}
+				if _, pods, pErr := e.backend.CheckK8s(gctx, targetNS, filters, nil); pErr == nil && len(pods) > 0 {
+					stageData["scanned_pods"] = pods[:min(len(pods), 10)]
+					cutoff := time.Now().Add(-time.Duration(lastMinutes) * time.Minute)
+					recentRestart := slices.ContainsFunc(pods, func(p K8sPodInfo) bool {
+						t, tErr := time.Parse(time.RFC3339, p.StartedAt)
+						return tErr == nil && t.After(cutoff)
+					})
+					if recentRestart {
+						hint += " Note: one or more scanned pods started within the lookback window (possible restart/deploy); older container logs may be gone."
+					}
+				}
+			}
+			gap = &Gap{Probe: "recent.logs", Reason: "no_logs_found", Hint: hint}
 		}
 		summaryText := fmt.Sprintf("%d error/warn (of %d total) in %d cluster(s) over the last %dm", len(matched), len(logs), len(clusters), lastMinutes)
 		if grepStr != "" {
@@ -345,13 +374,12 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 			Provider:   prov,
 			Summary:    summaryText,
 			DurationMs: time.Since(stStart).Milliseconds(),
-			Data: map[string]any{
-				"clusters":            clusters,
-				"extracted_ids":       ids,
-				"extracted_trace_ids": traces,
-			},
+			Data:       stageData,
 		})
 		rep.Findings = append(rep.Findings, findings...)
+		if gap != nil {
+			rep.Gaps = append(rep.Gaps, *gap)
+		}
 		appendLogTimeline(rep, matched, 15)
 		e.evaluateLogRules(rep, matched)
 		return nil
@@ -449,28 +477,44 @@ func (e *Engine) runParallelStages(ctx context.Context, rep *Report, ws *Workspa
 			}
 
 			var logEntries []LogEntry
+			var logGap *Gap
 			logLimit := 15
 			corrPattern := buildCorrelationGrep(rep.Context)
 			if rep.Mode == "check" && corrPattern != "" {
 				if len(targets) > 0 {
-					entries, prov, lErr := e.backend.FetchTargetedLogs(gctx, targetNS, targets, corrPattern, 60, 500, previous)
+					pass1Ctx, pass1Cancel := context.WithTimeout(gctx, 8*time.Second)
+					entries, prov, lErr := e.backend.FetchTargetedLogs(pass1Ctx, targetNS, targets, corrPattern, 60, 500, previous)
+					pass1Cancel()
 					if lErr == nil {
 						logEntries = entries
+					} else {
+						logGap = &Gap{
+							Probe:  "k8s.logs",
+							Reason: "log_fetch_error",
+							Hint:   fmt.Sprintf("Targeted pod log fetch incomplete (%v); try 'qxray recent --env %s --app <deployment> --grep %q'.", lErr, e.backend.EnvName(), corrPattern),
+						}
 					}
 					if len(logEntries) == 0 && lErr == nil && prov == "direct:k8s-logs" {
-						if entries, _, lErr := e.backend.FetchTargetedLogs(gctx, targetNS, targets, "", 60, 150, previous); lErr == nil {
-							logEntries = filterAlertLogs(entries)
-							logLimit = 8
+						deadline, hasDeadline := gctx.Deadline()
+						if !hasDeadline || time.Until(deadline) > 4*time.Second {
+							pass2Ctx, pass2Cancel := context.WithTimeout(gctx, 4*time.Second)
+							if entries, _, lErr := e.backend.FetchTargetedLogs(pass2Ctx, targetNS, targets, "", 60, 150, previous); lErr == nil {
+								logEntries = filterAlertLogs(entries)
+								logLimit = 8
+							}
+							pass2Cancel()
 						}
 					}
 				} else if caps.Logs {
-					if entries, prov, lErr := e.backend.BroadLogSearch(gctx, targetNS, corrPattern, deployFilters, 180, 40); lErr == nil {
+					broadCtx, broadCancel := context.WithTimeout(gctx, 8*time.Second)
+					if entries, prov, lErr := e.backend.BroadLogSearch(broadCtx, targetNS, corrPattern, deployFilters, 180, 40); lErr == nil {
 						logEntries = entries
 						if !caps.K8s && prov != "" {
 							st.Provider = prov
 							st.Summary = fmt.Sprintf("%d correlated log entries", len(entries))
 						}
 					}
+					broadCancel()
 				}
 			}
 			st.DurationMs = time.Since(stStart).Milliseconds()
@@ -487,6 +531,9 @@ func (e *Engine) runParallelStages(ctx context.Context, rep *Report, ws *Workspa
 				e.evaluateLogRules(rep, logEntries)
 			}
 			appendStage(nil, rep, st, findings, gap)
+			if logGap != nil {
+				rep.Gaps = append(rep.Gaps, *logGap)
+			}
 			return nil
 		})
 	}
@@ -552,6 +599,8 @@ func finalizeReport(rep *Report, providers []string, start time.Time) {
 		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: "No infrastructure providers were reachable; check 'gaps' and run 'qxray doctor'."}
 	case rep.Mode == "trace" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_logs_found" }) && rep.Context.ID == "":
 		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: fmt.Sprintf("No logs matched this trace identifier in the last %d minutes (try --last 24h or --last 7d).", cmp.Or(rep.Context.LastWindowMinute, 180))}
+	case rep.Mode == "recent" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_logs_found" }):
+		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: fmt.Sprintf("No logs matched the grep pattern in the last %d minutes (try widening --last, adding -p, or checking scanned_pods age).", cmp.Or(rep.Context.LastWindowMinute, 10))}
 	default:
 		rep.Verdict = Verdict{Status: "HEALTHY", Summary: "No critical anomalies detected across executed probes."}
 	}

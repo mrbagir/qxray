@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/mrbagir/qxray/internal/probe"
 	"github.com/mrbagir/qxray/internal/redact"
@@ -170,9 +172,10 @@ func (c *K8sClient) ListPods(ctx context.Context, ns string, nameFilters []strin
 	var list struct {
 		Items []struct {
 			Metadata struct {
-				Name        string            `json:"name"`
-				Annotations map[string]string `json:"annotations"`
-				Labels      map[string]string `json:"labels"`
+				Name              string            `json:"name"`
+				CreationTimestamp string            `json:"creationTimestamp"`
+				Annotations       map[string]string `json:"annotations"`
+				Labels            map[string]string `json:"labels"`
 			} `json:"metadata"`
 			Spec struct {
 				Containers []struct {
@@ -181,6 +184,7 @@ func (c *K8sClient) ListPods(ctx context.Context, ns string, nameFilters []strin
 			} `json:"spec"`
 			Status struct {
 				Phase             string `json:"phase"`
+				StartTime         string `json:"startTime"`
 				ContainerStatuses []struct {
 					Ready        bool `json:"ready"`
 					RestartCount int  `json:"restartCount"`
@@ -209,11 +213,14 @@ func (c *K8sClient) ListPods(ctx context.Context, ns string, nameFilters []strin
 				ctrNames = append(ctrNames, ctr.Name)
 			}
 		}
+		startedAt := firstNonEmpty(it.Status.StartTime, it.Metadata.CreationTimestamp)
 		out = append(out, probe.K8sPodInfo{
 			Name:       it.Metadata.Name,
 			Phase:      it.Status.Phase,
 			Ready:      ready,
 			Restarts:   restarts,
+			StartedAt:  startedAt,
+			Age:        formatPodAge(startedAt),
 			Containers: ctrNames,
 			GitCommit: firstNonEmpty(
 				it.Metadata.Annotations["app.openshift.io/vcs-ref"],
@@ -223,6 +230,27 @@ func (c *K8sClient) ListPods(ctx context.Context, ns string, nameFilters []strin
 		})
 	}
 	return out, nil
+}
+
+func formatPodAge(rfc3339 string) string {
+	if rfc3339 == "" {
+		return ""
+	}
+	t, err := time.Parse(time.RFC3339, rfc3339)
+	if err != nil {
+		return ""
+	}
+	d := max(time.Since(t), 0)
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh%dm", int(d.Hours()), int(d.Minutes())%60)
+	default:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	}
 }
 
 // FetchWorkspaceLogs fetches pod logs in parallel for matching deployments/containers
@@ -242,22 +270,37 @@ func (c *K8sClient) FetchWorkspaceLogs(ctx context.Context, ns string, targets [
 	if err != nil || len(pods) == 0 {
 		return nil, err
 	}
-	pods = pods[:min(len(pods), 12)]
+	slices.SortStableFunc(pods, func(a, b probe.K8sPodInfo) int {
+		if a.Ready != b.Ready {
+			if a.Ready {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(len(a.Name), len(b.Name))
+	})
+	pods = pods[:min(len(pods), 8)]
 
 	var mu sync.Mutex
 	var all []probe.LogEntry
+	var okPods int
+	var lastErr error
 	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(4)
 
 	fetchWithFallback := func(podName, ctr string, sinceSec, tail int, prev bool) {
 		entries, lErr := c.FetchPodLogs(gctx, targetNS, podName, ctr, sinceSec, tail, grep, prev)
-		if lErr != nil && ctr != "" {
+		if lErr != nil && ctr != "" && gctx.Err() == nil {
 			entries, lErr = c.FetchPodLogs(gctx, targetNS, podName, "", sinceSec, tail, grep, prev)
 		}
-		if lErr == nil && len(entries) > 0 {
-			mu.Lock()
+		mu.Lock()
+		if lErr == nil {
+			okPods++
 			all = append(all, entries...)
-			mu.Unlock()
+		} else {
+			lastErr = lErr
 		}
+		mu.Unlock()
 	}
 
 	for _, p := range pods {
@@ -272,7 +315,7 @@ func (c *K8sClient) FetchWorkspaceLogs(ctx context.Context, ns string, targets [
 		g.Go(func() error {
 			ctr := pickAppContainer(matched.Container, p.Containers)
 			fetchWithFallback(p.Name, ctr, minutes*60, tailPerPod, false)
-			if p.Restarts > 0 || forcePrevious || matched.Previous {
+			if gctx.Err() == nil && (p.Restarts > 0 || forcePrevious || matched.Previous) {
 				prevTail := 80
 				if tailPerPod > 0 {
 					prevTail = min(tailPerPod, 80)
@@ -283,6 +326,9 @@ func (c *K8sClient) FetchWorkspaceLogs(ctx context.Context, ns string, targets [
 		})
 	}
 	_ = g.Wait()
+	if okPods == 0 && lastErr != nil {
+		return nil, lastErr
+	}
 	return all, nil
 }
 
