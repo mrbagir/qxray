@@ -138,6 +138,15 @@ func runProbeCmd(cmd string, cf commonFlags, timeout time.Duration, rawTarget st
 	defer cancel()
 
 	rep := run(ctx, eng)
+	if strings.TrimSpace(cf.env) == "" && cfg.Get("QXRAY_DEFAULT_ENV", "") == "" {
+		if avail := cfg.DiscoverEnvs(); len(avail) > 0 && !(len(avail) == 1 && avail[0] == "default") {
+			rep.Gaps = append(rep.Gaps, probe.Gap{
+				Probe:  "env",
+				Reason: "default_env_fallback",
+				Hint:   fmt.Sprintf("Ran with env=default because --env was omitted; discovered environments in .env: %s. Re-run with --env <name> or set QXRAY_DEFAULT_ENV in .env.", strings.Join(avail, ", ")),
+			})
+		}
+	}
 	_, _ = report.SaveHistory(cfg.ConfigDir, rep.RunID, rep)
 	outBytes, pErr := printReport(rep, cf.format)
 	meta.K8sRoute = chain.K8s.ActiveRoute()

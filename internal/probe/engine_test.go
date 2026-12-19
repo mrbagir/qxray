@@ -478,3 +478,71 @@ func TestEngineRecentGrepEmptyReturnsIncompleteWithScannedPods(t *testing.T) {
 		t.Fatalf("expected scanned_pods in stage data, got %+v", rep.Stages)
 	}
 }
+
+func TestEngineRecentCatchesInfoLevelRuleMatchAndIncludesSample(t *testing.T) {
+	reg, _ := LoadRegistry("", "")
+
+	t.Run("info_level_downstream_rejection_caught", func(t *testing.T) {
+		fb := &fakeBackend{
+			env:  "staging",
+			ns:   "staging",
+			caps: Capabilities{K8s: true, Logs: true},
+			logs: []LogEntry{
+				{Timestamp: "2026-12-19T07:03:25Z", Pod: "pay-api-1", Level: "INFO", Message: `gateway response={"errorCode":"ERR-99","message":"rejected"}`},
+			},
+		}
+		rep := NewEngine(fb, reg).Recent(context.Background(), 20, "", "pay-api", "", 120, false)
+		if rep.Verdict.Status != "CRITICAL" {
+			t.Fatalf("expected CRITICAL verdict for INFO log matching downstream rule, got %+v", rep.Verdict)
+		}
+		if len(rep.Timeline) == 0 {
+			t.Fatal("expected rule-matched INFO log in timeline")
+		}
+	})
+
+	t.Run("app_without_alerts_returns_recent_sample", func(t *testing.T) {
+		fb := &fakeBackend{
+			env:  "staging",
+			ns:   "staging",
+			caps: Capabilities{K8s: true, Logs: true},
+			logs: []LogEntry{
+				{Timestamp: "2026-12-19T07:01:00Z", Pod: "pay-api-1", Level: "INFO", Message: "health check ok"},
+				{Timestamp: "2026-12-19T07:02:00Z", Pod: "pay-api-1", Level: "INFO", Message: "processed batch 12"},
+			},
+		}
+		rep := NewEngine(fb, reg).Recent(context.Background(), 20, "", "pay-api", "", 120, false)
+		if rep.Verdict.Status != "HEALTHY" {
+			t.Fatalf("expected HEALTHY verdict, got %+v", rep.Verdict)
+		}
+		if len(rep.Stages) == 0 || rep.Stages[0].Data["recent_sample"] == nil {
+			t.Fatalf("expected recent_sample when app has non-alert logs, got %+v", rep.Stages)
+		}
+	})
+}
+
+func TestInvestigateSkipsUnfilteredK8sAndCapsFindings(t *testing.T) {
+	reg, _ := LoadRegistry("", "")
+	unhealthy := make([]K8sDeployInfo, 15)
+	for i := range unhealthy {
+		unhealthy[i] = K8sDeployInfo{Name: "svc-" + string(rune('a'+i)), Desired: 1, Ready: 0}
+	}
+	fb := &fakeBackend{
+		env:     "staging",
+		ns:      "staging",
+		caps:    Capabilities{K8s: true, Logs: true},
+		deploys: unhealthy,
+	}
+
+	// Generic check without workspace targets skips cluster-wide K8s health scan.
+	rep := NewEngine(fb, reg).Investigate(context.Background(), "12345", "", false, nil)
+	if len(rep.Findings) != 0 {
+		t.Fatalf("expected 0 K8s findings on unfiltered generic check, got %d: %+v", len(rep.Findings), rep.Findings)
+	}
+
+	// Explicit --only k8s runs K8s health scan and caps findings at 10 + 1 summary.
+	only, _ := ParseStageFilter("k8s")
+	repOnly := NewEngine(fb, reg).Investigate(context.Background(), "12345", "", false, only)
+	if len(repOnly.Findings) != 11 {
+		t.Fatalf("expected 11 capped K8s findings (10 + 1 summary), got %d", len(repOnly.Findings))
+	}
+}

@@ -310,7 +310,7 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 			return nil
 		}
 
-		matched := filterAlertLogs(logs)
+		matched := e.filterAlertOrRuleLogs(logs)
 		if grepStr != "" {
 			matched = logs
 		}
@@ -360,6 +360,8 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 				}
 			}
 			gap = &Gap{Probe: "recent.logs", Reason: "no_logs_found", Hint: hint}
+		} else if appName != "" && len(logs) > 0 {
+			stageData["recent_sample"] = logs[max(0, len(logs)-5):]
 		}
 		summaryText := fmt.Sprintf("%d error/warn (of %d total) in %d cluster(s) over the last %dm", len(matched), len(logs), len(clusters), lastMinutes)
 		if grepStr != "" {
@@ -466,14 +468,16 @@ func (e *Engine) runParallelStages(ctx context.Context, rep *Report, ws *Workspa
 				findings []Finding
 				gap      *Gap
 			)
-			if caps.K8s {
+			// Skip unfiltered cluster-wide K8s health scan during check unless workspace defines targets, apps were discovered, or --only k8s was requested.
+			runK8sHealth := caps.K8s && (len(deployFilters) > 0 || (len(only) > 0 && only["k8s"]))
+			if runK8sHealth {
 				var reqEnvs map[string][]string
 				if ws != nil {
 					reqEnvs = ws.K8s.RequiredEnvs
 				}
 				st, findings, gap = e.runK8sHealthProbe(gctx, targetNS, deployFilters, reqEnvs)
 			} else {
-				st = StageResult{Name: "6. Kubernetes & Logs", Status: SeverityOK, Provider: "logs", Summary: "Log correlation check"}
+				st = StageResult{Name: "6. Kubernetes & Logs", Status: SeverityOK, Provider: "logs", Summary: "Log correlation check (skipped unfiltered cluster-wide K8s scan)"}
 			}
 
 			var logEntries []LogEntry
@@ -499,7 +503,7 @@ func (e *Engine) runParallelStages(ctx context.Context, rep *Report, ws *Workspa
 						if !hasDeadline || time.Until(deadline) > 4*time.Second {
 							pass2Ctx, pass2Cancel := context.WithTimeout(gctx, 4*time.Second)
 							if entries, _, lErr := e.backend.FetchTargetedLogs(pass2Ctx, targetNS, targets, "", 60, 150, previous); lErr == nil {
-								logEntries = filterAlertLogs(entries)
+								logEntries = e.filterAlertOrRuleLogs(entries)
 								logLimit = 8
 							}
 							pass2Cancel()
@@ -509,7 +513,7 @@ func (e *Engine) runParallelStages(ctx context.Context, rep *Report, ws *Workspa
 					broadCtx, broadCancel := context.WithTimeout(gctx, 8*time.Second)
 					if entries, prov, lErr := e.backend.BroadLogSearch(broadCtx, targetNS, corrPattern, deployFilters, 180, 40); lErr == nil {
 						logEntries = entries
-						if !caps.K8s && prov != "" {
+						if !runK8sHealth && prov != "" {
 							st.Provider = prov
 							st.Summary = fmt.Sprintf("%d correlated log entries", len(entries))
 						}
@@ -540,6 +544,35 @@ func (e *Engine) runParallelStages(ctx context.Context, rep *Report, ws *Workspa
 
 	_ = g.Wait()
 	sortStages(rep.Stages)
+}
+
+// filterAlertOrRuleLogs retains ERROR/WARN/FATAL/PANIC entries as well as INFO-level logs
+// that match an active incident signature rule (e.g., downstream errorCode rejections logged at INFO).
+func (e *Engine) filterAlertOrRuleLogs(logs []LogEntry) []LogEntry {
+	out := make([]LogEntry, 0, len(logs))
+	for _, l := range logs {
+		switch strings.ToUpper(l.Level) {
+		case "ERROR", "WARN", "FATAL", "PANIC":
+			out = append(out, l)
+			continue
+		}
+		if e.matchesAnyLogRule(l) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func (e *Engine) matchesAnyLogRule(l LogEntry) bool {
+	if e.registry == nil {
+		return false
+	}
+	for _, rule := range e.registry.Rules {
+		if rule.compiledRe != nil && (rule.compiledRe.MatchString(l.Message) || rule.compiledRe.MatchString(l.Raw)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) evaluateLogRules(rep *Report, logs []LogEntry) {

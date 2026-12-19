@@ -387,3 +387,29 @@ func TestFormatPodAge(t *testing.T) {
 		t.Fatalf("expected empty string on invalid timestamp, got %q", got)
 	}
 }
+
+func TestK8sFetchPodLogsExtendedLengthOnGrepMatch(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "none"))
+	longBody := `{"msg":"inquiryNPWP","payload":"` + strings.Repeat("x", 1200) + `","inquiryId":"INQ-777"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("2026-12-19T07:00:00Z " + longBody + "\n"))
+	}))
+	defer srv.Close()
+
+	c := NewK8sClient(config.EnvProfile{Name: "staging", K8SServer: srv.URL, K8SToken: "tok", K8SNamespace: "staging"})
+	matched, err := c.FetchPodLogs(context.Background(), "staging", "app-1", "", 600, 100, "inquiryNPWP", false)
+	if err != nil || len(matched) != 1 {
+		t.Fatalf("expected 1 grep match, got len=%d err=%v", len(matched), err)
+	}
+	if !strings.Contains(matched[0].Message, "INQ-777") {
+		t.Fatalf("expected full grep-matched JSON up to 2000 chars containing INQ-777, got len=%d", len(matched[0].Message))
+	}
+
+	unmatched, err := c.FetchPodLogs(context.Background(), "staging", "app-1", "", 600, 100, "", false)
+	if err != nil || len(unmatched) != 1 {
+		t.Fatalf("expected 1 non-grep line, got len=%d err=%v", len(unmatched), err)
+	}
+	if len(unmatched[0].Message) > 510 {
+		t.Fatalf("expected non-grep INFO line truncated near 500 chars, got len=%d", len(unmatched[0].Message))
+	}
+}

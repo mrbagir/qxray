@@ -282,16 +282,25 @@ func (e *Engine) runK8sHealthProbe(ctx context.Context, ns string, filters []str
 		return st, nil, gap
 	}
 
+	const maxK8sFindings = 10
 	var findings []Finding
+	suppressed := 0
+	addFinding := func(f Finding) {
+		if len(findings) < maxK8sFindings {
+			findings = append(findings, f)
+		} else {
+			suppressed++
+		}
+	}
 	status := SeverityOK
 	for _, d := range deploys {
 		if (d.Desired > 0 && d.Ready == 0) || (len(filters) > 0 && d.Desired == 0) {
 			status = SeverityCrit
-			findings = append(findings, Finding{Severity: SeverityCrit, Category: "K8S_POD", Message: fmt.Sprintf("Deployment %s is running at %d/%d replicas.", d.Name, d.Ready, d.Desired)})
+			addFinding(Finding{Severity: SeverityCrit, Category: "K8S_POD", Message: fmt.Sprintf("Deployment %s is running at %d/%d replicas.", d.Name, d.Ready, d.Desired)})
 		}
 		if len(d.MissingEnvs) > 0 {
 			status = SeverityCrit
-			findings = append(findings, Finding{Severity: SeverityCrit, Category: "K8S_ENV", Message: fmt.Sprintf("Deployment %s is missing required env vars: %s", d.Name, strings.Join(d.MissingEnvs, ", "))})
+			addFinding(Finding{Severity: SeverityCrit, Category: "K8S_ENV", Message: fmt.Sprintf("Deployment %s is missing required env vars: %s", d.Name, strings.Join(d.MissingEnvs, ", "))})
 		}
 	}
 	for _, p := range pods {
@@ -299,8 +308,15 @@ func (e *Engine) runK8sHealthProbe(ctx context.Context, ns string, filters []str
 			if status != SeverityCrit {
 				status = SeverityWarn
 			}
-			findings = append(findings, Finding{Severity: SeverityWarn, Category: "K8S_POD", Message: fmt.Sprintf("Pod %s phase=%s ready=%v restarts=%d", p.Name, p.Phase, p.Ready, p.Restarts)})
+			addFinding(Finding{Severity: SeverityWarn, Category: "K8S_POD", Message: fmt.Sprintf("Pod %s phase=%s ready=%v restarts=%d", p.Name, p.Phase, p.Ready, p.Restarts)})
 		}
+	}
+	if suppressed > 0 {
+		findings = append(findings, Finding{
+			Severity: status,
+			Category: "K8S_POD",
+			Message:  fmt.Sprintf("... and %d more unhealthy deployment(s)/pod(s) in namespace %s (omitted for brevity).", suppressed, cmp.Or(strings.TrimSpace(ns), e.backend.Namespace(), "default")),
+		})
 	}
 
 	return StageResult{

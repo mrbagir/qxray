@@ -354,6 +354,7 @@ func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container str
 	matchGrep := probe.CompileGrepMatcher(grep)
 	lines := strings.Split(string(raw), "\n")
 	includeIdx := make([]bool, len(lines))
+	directMatch := make([]bool, len(lines))
 	for i, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -365,6 +366,7 @@ func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container str
 		}
 		if matchGrep(line) {
 			includeIdx[i] = true
+			directMatch[i] = true
 			for j := max(0, i-5); j <= min(len(lines)-1, i+5); j++ {
 				if lvl := detectLogLevel(lines[j]); lvl == "ERROR" || lvl == "WARN" {
 					includeIdx[j] = true
@@ -391,17 +393,23 @@ func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container str
 		ts, body := splitK8sTimestamp(line)
 		redacted := redact.Text(body)
 		lvl := detectLogLevel(redacted)
-		maxLen := 500
-		lowerRaw := strings.ToLower(redacted)
-		if lvl == "ERROR" || lvl == "WARN" || strings.Contains(lowerRaw, "response") || strings.Contains(lowerRaw, "http://") || strings.Contains(lowerRaw, "https://") {
-			maxLen = 900
+		msg := ""
+		if directMatch[i] {
+			msg = truncateStr(redacted, 2000)
+		} else {
+			maxLen := 500
+			lowerRaw := strings.ToLower(redacted)
+			if lvl == "ERROR" || lvl == "WARN" || strings.Contains(lowerRaw, "response") || strings.Contains(lowerRaw, "http://") || strings.Contains(lowerRaw, "https://") {
+				maxLen = 900
+			}
+			msg = truncateStr(compactJSONLog(redacted), maxLen)
 		}
 		entries = append(entries, probe.LogEntry{
 			Timestamp: ts,
 			Namespace: targetNS,
 			Pod:       podLabel,
 			Level:     lvl,
-			Message:   truncateStr(compactJSONLog(redacted), maxLen),
+			Message:   msg,
 		})
 	}
 	return entries, nil

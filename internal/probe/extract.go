@@ -381,17 +381,6 @@ func isSuccessCode(code string) bool {
 	}
 }
 
-func filterAlertLogs(logs []LogEntry) []LogEntry {
-	out := make([]LogEntry, 0, len(logs))
-	for _, l := range logs {
-		switch strings.ToUpper(l.Level) {
-		case "ERROR", "WARN", "FATAL", "PANIC":
-			out = append(out, l)
-		}
-	}
-	return out
-}
-
 func clusterLogs(logs []LogEntry) ([]map[string]any, []string, []string) {
 	counts := make(map[string]int)
 	samples := make(map[string]LogEntry)
