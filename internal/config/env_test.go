@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -175,4 +176,63 @@ func TestUpsertDotEnvAndRoundTripSpecialChars(t *testing.T) {
 	if got2["DB_DEV_HOST"] != "10.0.0.2" || got2["DB_DEV_PASSWORD"] != updates["DB_DEV_PASSWORD"] || got2["EXTRA_KEY"] != "hello!world" {
 		t.Fatalf("unexpected values after second upsert: %+v", got2)
 	}
+}
+
+func TestDiscoverEnvs(t *testing.T) {
+	// Ensure ambient host env vars don't leak into discovery tests.
+	for _, k := range []string{"QXRAY_ENVS", "QXRAY_DEFAULT_ENV"} {
+		t.Setenv(k, "")
+	}
+
+	t.Run("explicit_qxray_envs_preserves_order", func(t *testing.T) {
+		cfg := &Config{Values: map[string]string{
+			"QXRAY_ENVS":     "staging, dev, prod, dev",
+			"DB_QA_URL":      "postgres://u:p@qa:5432/app",
+			"K8S_NS_IGNORED": "ignored",
+		}}
+		got := cfg.DiscoverEnvs()
+		want := []string{"staging", "dev", "prod"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("DiscoverEnvs() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("auto_discover_filters_db_aliases_and_non_sql_hosts", func(t *testing.T) {
+		cfg := &Config{Values: map[string]string{
+			"DB_DEV_HOST":          "10.0.0.1",
+			"DB_DEV_NAME":          "app",
+			"DB_DEV_AUTH_NAME":     "app_auth",
+			"DB_DEV_AUTH_DSN":      "host=10.0.0.1 dbname=app_auth",
+			"DB_DEV_BILLING_URL":   "postgres://u:p@10.0.0.1:5432/billing",
+			"DB_STAGING_URL":       "mysql://u:p@10.0.0.2:3306/app",
+			"DB_SSH_TUNNEL_HOST":   "10.0.0.9",
+			"DB_SSH_TUNNEL_PORT":   "22",
+			"DB_SSH_TUNNEL_USER":   "ops",
+			"DB_BARE_HOST":         "10.0.0.10",
+			"DB_CUSTOM_URL":        "https://not-a-sql-dsn.example.com",
+			"K8S_NS_DEV":           "app-dev",
+			"K8S_NS_PROD_EU":       "app-prod-eu",
+			"DB_PROD_EU_URL":       "postgres://u:p@10.0.0.3:5432/app",
+			"DB_PROD_URL":          "postgres://u:p@10.0.0.4:5432/app",
+			"RABBITMQ_MGMT_URL_QA": "http://rabbit-qa.local:15672",
+			"QXRAY_DEFAULT_ENV":    "local",
+		}}
+		got := cfg.DiscoverEnvs()
+		want := []string{"dev", "local", "prod", "prod_eu", "qa", "staging"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("DiscoverEnvs() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("unscoped_fallback_to_default", func(t *testing.T) {
+		cfg := &Config{Values: map[string]string{
+			"DATABASE_URL": "postgres://u:p@localhost:5432/app",
+			"REDIS_URL":    "redis://localhost:6379/0",
+		}}
+		got := cfg.DiscoverEnvs()
+		want := []string{"default"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("DiscoverEnvs() = %v, want %v", got, want)
+		}
+	})
 }

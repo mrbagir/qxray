@@ -34,6 +34,7 @@ qxray version
 |---|---|
 | qxray doctor | Verify connectivity across auto-detected and configured providers |
 | qxray doctor --env \<env> | Verify connectivity for a specific environment (e.g. dev, staging, prod) |
+| qxray doctor --all | Verify connectivity across all environments discovered from .env (or QXRAY_ENVS) |
 | qxray setup --env \<env> | Interactive .env setup wizard (auto-detects kubeconfig, masked secrets, mode 0600) |
 | qxray init | Initialize ~/.config/qxray/ (presets/, workspaces/, rules/, history/, .env.example) |
 | qxray init --local | Create a starter ./.qxray.yaml workspace in the current Git repository |

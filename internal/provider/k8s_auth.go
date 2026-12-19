@@ -305,6 +305,15 @@ func (c *K8sClient) doGet(ctx context.Context, path string) ([]byte, error) {
 	return c.resolveAndGet(ctx, path, "", "")
 }
 
+// k8sSessionLocks serializes cold authentication per cluster session key across K8sClient instances
+// in the same process (e.g. parallel `qxray doctor --all` checks sharing one OpenShift cluster).
+var k8sSessionLocks sync.Map
+
+func k8sSessionMutex(key string) *sync.Mutex {
+	v, _ := k8sSessionLocks.LoadOrStore(key, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
 // resolveAndGet establishes (or recovers) a working Kubernetes/OpenShift session:
 //  0. Local cached session (k8s_session.json, TTL 20m) when warm, or kubeconfig client-cert auth
 //  1. Primary account — Native API
@@ -312,6 +321,11 @@ func (c *K8sClient) doGet(ctx context.Context, path string) ([]byte, error) {
 //  3. Fallback account — Native API
 //  4. Fallback account — OpenShift Console proxy (:443)
 func (c *K8sClient) resolveAndGet(ctx context.Context, path, failedMode, failedTok string) ([]byte, error) {
+	if key := c.sessionCacheKey(); key != "" {
+		sm := k8sSessionMutex(key)
+		sm.Lock()
+		defer sm.Unlock()
+	}
 	c.authMu.Lock()
 	defer c.authMu.Unlock()
 

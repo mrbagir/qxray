@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	embedfs "github.com/mrbagir/qxray/embed"
 	"github.com/mrbagir/qxray/internal/config"
 	"github.com/mrbagir/qxray/internal/probe"
@@ -245,23 +247,19 @@ func runDoctor(args []string) error {
 	fset := flag.NewFlagSet("doctor", flag.ExitOnError)
 	var cf commonFlags
 	cf.bind(fset, false, false, false)
+	all := fset.Bool("all", false, "Check all environments discovered from .env (or QXRAY_ENVS)")
 	_ = fset.Parse(reorderFlags(fset, args))
 	if err := cf.validate(false); err != nil {
 		return err
+	}
+	if *all && strings.TrimSpace(cf.env) != "" {
+		return fmt.Errorf("cannot combine --all with --env")
 	}
 
 	cfg, err := config.Load(cf.envFile)
 	if err != nil {
 		return err
 	}
-	envName := resolveEnvFlag(cfg, cf.env)
-	chain := provider.NewChain(cfg.Profile(envName))
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	start := time.Now()
-	checks := chain.Doctor(ctx)
-	reachable := slices.ContainsFunc(checks, func(c probe.DoctorCheck) bool { return c.Reachable })
 
 	localWS := config.FindLocalWorkspace()
 	localWSErr := ""
@@ -272,6 +270,19 @@ func runDoctor(args []string) error {
 			localWSErr = vErr.Error()
 		}
 	}
+
+	if *all {
+		return runDoctorAll(cfg, cf.format, localWS, localWSErr)
+	}
+
+	envName := resolveEnvFlag(cfg, cf.env)
+	chain := provider.NewChain(cfg.Profile(envName))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	checks := chain.Doctor(ctx)
+	reachable := slices.ContainsFunc(checks, func(c probe.DoctorCheck) bool { return c.Reachable })
 
 	exitCode := 0
 	if !reachable {
@@ -294,24 +305,9 @@ func runDoctor(args []string) error {
 		fmt.Println(out)
 	} else {
 		fmt.Printf("qxray doctor | env=%s | env_file=%s\n", chain.Profile.Name, cmp.Or(cfg.EnvFile, "(none - using process env/kubeconfig)"))
-		if localWS != "" {
-			if localWSErr != "" {
-				fmt.Printf("local_workspace=%s (INVALID: %s)\n", localWS, localWSErr)
-			} else {
-				fmt.Printf("local_workspace=%s\n", localWS)
-			}
-		}
+		printLocalWorkspaceLine(localWS, localWSErr)
 		fmt.Println()
-		for _, c := range checks {
-			status := "SKIP"
-			if c.Configured {
-				status = "FAIL"
-				if c.Reachable {
-					status = "OK  "
-				}
-			}
-			fmt.Printf("  %-4s  %-34s %4dms  %s\n", status, c.Name, c.LatencyMs, redact.Text(c.Detail))
-		}
+		printDoctorChecks(checks)
 		if !reachable {
 			fmt.Printf("\nNext steps (no providers reachable):\n")
 			if cfg.EnvFile == "" {
@@ -327,6 +323,125 @@ func runDoctor(args []string) error {
 		return silentExitError{code: exitCode}
 	}
 	return nil
+}
+
+type doctorEnvResult struct {
+	Env       string              `json:"env"`
+	Reachable bool                `json:"reachable"`
+	Checks    []probe.DoctorCheck `json:"checks"`
+}
+
+func runDoctorAll(cfg *config.Config, format, localWS, localWSErr string) error {
+	envs := cfg.DiscoverEnvs()
+	results := make([]doctorEnvResult, len(envs))
+	routes := make([]string, len(envs))
+	durations := make([]int64, len(envs))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	var g errgroup.Group
+	g.SetLimit(4)
+	for i, envName := range envs {
+		g.Go(func() error {
+			chain := provider.NewChain(cfg.Profile(envName))
+			start := time.Now()
+			checks := chain.Doctor(ctx)
+			results[i] = doctorEnvResult{
+				Env:       chain.Profile.Name,
+				Reachable: slices.ContainsFunc(checks, func(c probe.DoctorCheck) bool { return c.Reachable }),
+				Checks:    checks,
+			}
+			routes[i] = chain.K8s.ActiveRoute()
+			durations[i] = time.Since(start).Milliseconds()
+			return nil
+		})
+	}
+	_ = g.Wait()
+
+	var okCount, failCount, skipCount, reachableEnvs int
+	for i, res := range results {
+		ec := 0
+		if res.Reachable {
+			reachableEnvs++
+		} else {
+			ec = 1
+		}
+		report.RecordDoctor(cfg.ConfigDir, version, format, res.Env, routes[i], res.Checks, durations[i], ec)
+		for _, c := range res.Checks {
+			if !c.Configured {
+				skipCount++
+			} else if c.Reachable {
+				okCount++
+			} else {
+				failCount++
+			}
+		}
+	}
+
+	exitCode := 0
+	if reachableEnvs == 0 {
+		exitCode = 1
+	}
+
+	if format == "json" {
+		payload := map[string]any{
+			"env_file":        cfg.EnvFile,
+			"local_workspace": localWS,
+			"environments":    results,
+			"summary": map[string]int{
+				"environments":           len(results),
+				"reachable_environments": reachableEnvs,
+				"ok":                     okCount,
+				"fail":                   failCount,
+				"skip":                   skipCount,
+			},
+		}
+		if localWSErr != "" {
+			payload["local_workspace_error"] = localWSErr
+		}
+		out, err := report.FormatJSON(payload, true)
+		if err != nil {
+			return err
+		}
+		fmt.Println(out)
+	} else {
+		fmt.Printf("qxray doctor --all | envs=%s | env_file=%s\n", strings.Join(envs, ","), cmp.Or(cfg.EnvFile, "(none - using process env/kubeconfig)"))
+		printLocalWorkspaceLine(localWS, localWSErr)
+		for _, res := range results {
+			fmt.Printf("\n[%s]\n", res.Env)
+			printDoctorChecks(res.Checks)
+		}
+		fmt.Printf("\nSummary: %d env(s) (%d reachable) | %d OK, %d FAIL, %d SKIP\n", len(results), reachableEnvs, okCount, failCount, skipCount)
+	}
+	if exitCode != 0 {
+		return silentExitError{code: exitCode}
+	}
+	return nil
+}
+
+func printLocalWorkspaceLine(localWS, localWSErr string) {
+	if localWS == "" {
+		return
+	}
+	if localWSErr != "" {
+		fmt.Printf("local_workspace=%s (INVALID: %s)\n", localWS, localWSErr)
+		return
+	}
+	fmt.Printf("local_workspace=%s\n", localWS)
+}
+
+func printDoctorChecks(checks []probe.DoctorCheck) {
+	for _, c := range checks {
+		status := "SKIP"
+		if c.Configured {
+			status = "FAIL"
+			if c.Reachable {
+				status = "OK  "
+			}
+		}
+		fmt.Printf("  %-4s  %-34s %4dms  %s\n", status, c.Name, c.LatencyMs, redact.Text(c.Detail))
+	}
 }
 
 func runInit(args []string) error {
@@ -672,7 +787,7 @@ Usage:
   qxray trace <trace_id>    [--last 3h|24h|7d] [--env <env>] [-w workspace] [--format text|json|ai] [--env-file path]
   qxray recent              [--last 10m|1h|1d] [--grep pattern] [--tail N] [-w workspace] [--app service] [-p] [--env <env>] [--format text|json|ai] [--env-file path]
   qxray discover            [--env <env>] [--ns namespace] [--format text|json] [--env-file path]
-  qxray doctor              [--env <env>] [--format text|json] [--env-file path]
+  qxray doctor              [--env <env> | --all] [--format text|json] [--env-file path]
   qxray setup               [--env <env>] [--env-file path] Interactive .env setup wizard (masked secrets, mode 0600)
   qxray init [--local|-i]   Initialize ~/.config/qxray/ (use --local for ./.qxray.yaml, -i for interactive setup)
   qxray schema              Print declarative workspace, preset, and incident rule YAML templates

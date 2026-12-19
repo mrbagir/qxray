@@ -124,6 +124,128 @@ func (c *Config) DefaultEnv() string {
 	return "default"
 }
 
+var discoverScopedPrefixes = []string{
+	"K8S_NS_", "K8S_SERVER_", "K8S_CONSOLE_URL_", "K8S_CONTEXT_",
+	"RABBITMQ_MGMT_URL_", "REDIS_ADDR_", "REDIS_URL_",
+	"LOKI_URL_", "KIBANA_URL_", "ELASTIC_URL_", "HYPERDX_URL_", "CLICKHOUSE_URL_",
+	"RUNDECK_URL_", "RD_URL_",
+}
+
+// DiscoverEnvs returns environments configured in QXRAY_ENVS or inferred from scoped keys in .env/process env.
+// Falls back to [DefaultEnv()] when no scoped environments are found.
+func (c *Config) DiscoverEnvs() []string {
+	if raw := c.Get("QXRAY_ENVS", ""); raw != "" {
+		var explicit []string
+		for _, item := range strings.Split(raw, ",") {
+			if env, err := ParseEnv(item); err == nil && !slices.Contains(explicit, env) {
+				explicit = append(explicit, env)
+			}
+		}
+		if len(explicit) > 0 {
+			return explicit
+		}
+	}
+
+	all := c.mergedEnvMap()
+	nonDB := make(map[string]bool)
+	dbCands := make(map[string]bool)
+
+	for k, v := range all {
+		for _, pfx := range discoverScopedPrefixes {
+			if suffix, ok := strings.CutPrefix(k, pfx); ok {
+				if env, err := ParseEnv(suffix); err == nil {
+					nonDB[env] = true
+				}
+			}
+		}
+		if rest, ok := strings.CutPrefix(k, "DB_"); ok && !slices.Contains(reservedDBKeys, rest) {
+			switch {
+			case strings.HasSuffix(rest, "_URL"):
+				cand := strings.TrimSuffix(rest, "_URL")
+				if looksLikeSQLDSN(v) {
+					if env, err := ParseEnv(cand); err == nil {
+						dbCands[env] = true
+					}
+				}
+			case strings.HasSuffix(rest, "_DSN"):
+				cand := strings.TrimSuffix(rest, "_DSN")
+				if looksLikeSQLDSN(v) {
+					if env, err := ParseEnv(cand); err == nil {
+						dbCands[env] = true
+					}
+				}
+			case strings.HasSuffix(rest, "_HOST"):
+				cand := strings.TrimSuffix(rest, "_HOST")
+				if all["DB_"+cand+"_NAME"] != "" || all["DB_"+cand+"_DRIVER"] != "" ||
+					all["DB_"+cand+"_URL"] != "" || all["DB_"+cand+"_DSN"] != "" {
+					if env, err := ParseEnv(cand); err == nil {
+						dbCands[env] = true
+					}
+				}
+			}
+		}
+	}
+
+	combined := make(map[string]bool, len(nonDB)+len(dbCands))
+	for e := range nonDB {
+		combined[e] = true
+	}
+	for e := range dbCands {
+		combined[e] = true
+	}
+	// Drop DB_<ENV>_<ALIAS> entries when <ENV> itself is already discovered (unless backed by non-DB scoped keys).
+	for e := range dbCands {
+		if nonDB[e] {
+			continue
+		}
+		for base := range combined {
+			if base != e && strings.HasPrefix(e, base+"_") {
+				delete(combined, e)
+				break
+			}
+		}
+	}
+	if raw := c.Get("QXRAY_DEFAULT_ENV", ""); raw != "" {
+		if env, err := ParseEnv(raw); err == nil {
+			combined[env] = true
+		}
+	}
+	if len(combined) == 0 {
+		return []string{c.DefaultEnv()}
+	}
+	envs := make([]string, 0, len(combined))
+	for e := range combined {
+		envs = append(envs, e)
+	}
+	slices.Sort(envs)
+	return envs
+}
+
+func (c *Config) mergedEnvMap() map[string]string {
+	all := make(map[string]string)
+	if c != nil {
+		for k, v := range c.Values {
+			if tv := strings.TrimSpace(v); tv != "" {
+				all[k] = tv
+			}
+		}
+	}
+	for _, entry := range os.Environ() {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			if tv := strings.TrimSpace(v); tv != "" {
+				all[k] = tv
+			}
+		}
+	}
+	return all
+}
+
+func looksLikeSQLDSN(v string) bool {
+	l := strings.ToLower(strings.TrimSpace(v))
+	return strings.HasPrefix(l, "postgres://") || strings.HasPrefix(l, "postgresql://") ||
+		strings.HasPrefix(l, "mysql://") || strings.Contains(l, "host=") || strings.Contains(l, "@tcp(")
+}
+
 // FindLocalWorkspace walks up from cwd (up to 4 levels) looking for ./.qxray.yaml.
 func FindLocalWorkspace() string { return walkUpFile(LocalWorkspaceFile, 4) }
 
@@ -304,19 +426,7 @@ func (c *Config) Profile(envName string) EnvProfile {
 var reservedDBKeys = []string{"HOST", "PORT", "USER", "PASSWORD", "NAME", "SSLMODE", "DRIVER", "URL", "DSN"}
 
 func (c *Config) collectExtraDBs(p *EnvProfile, envPrefix string, allowShared bool) {
-	all := make(map[string]string)
-	if c != nil {
-		for k, v := range c.Values {
-			if strings.TrimSpace(v) != "" {
-				all[k] = strings.TrimSpace(v)
-			}
-		}
-	}
-	for _, entry := range os.Environ() {
-		if k, v, ok := strings.Cut(entry, "="); ok && strings.TrimSpace(v) != "" {
-			all[k] = strings.TrimSpace(v)
-		}
-	}
+	all := c.mergedEnvMap()
 
 	register := func(k, v, pfx string, overwrite bool) {
 		if !strings.HasPrefix(k, pfx) {

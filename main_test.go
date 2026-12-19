@@ -126,3 +126,9 @@ func TestParseEnum(t *testing.T) {
 		t.Fatal("expected error for invalid enum value")
 	}
 }
+
+func TestRunDoctorAllWithEnvRejected(t *testing.T) {
+	if err := runDoctor([]string{"--all", "--env", "dev"}); err == nil {
+		t.Fatal("expected error when combining --all and --env")
+	}
+}

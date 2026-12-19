@@ -2,3 +2,4 @@
 qxray
 *.test
 coverage.out
+tmp/
