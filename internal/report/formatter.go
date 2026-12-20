@@ -267,7 +267,7 @@ func compactStageData(stageName string, data map[string]any) map[string]any {
 			var keep []probe.K8sPodInfo
 			healthy := 0
 			for _, p := range pods {
-				if !p.Ready || p.Phase != "Running" || p.Restarts > 0 {
+				if !p.Ready || p.Phase != "Running" || p.Restarts > 0 || p.Reason != "" || p.LastTerminated != "" {
 					keep = append(keep, p)
 				} else {
 					healthy++
@@ -277,6 +277,12 @@ func compactStageData(stageName string, data map[string]any) map[string]any {
 			if len(keep) > 0 {
 				out["pods"] = keep
 			}
+		}
+		if evs, ok := data["warning_events"].([]probe.K8sEventInfo); ok && len(evs) > 0 {
+			out["warning_events"] = evs[:min(len(evs), 10)]
+		}
+		if empty, ok := data["empty_endpoints"].([]string); ok && len(empty) > 0 {
+			out["empty_endpoints"] = empty
 		}
 		if logs, ok := data["matched_logs"]; ok {
 			if typed, ok := logs.([]probe.LogEntry); ok {

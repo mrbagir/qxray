@@ -38,10 +38,10 @@ type InfraBackend interface {
 	Capabilities() Capabilities
 	ProvidersUsed() []string
 	QueryDB(ctx context.Context, dbAlias, sqlText string, args ...any) (*QueryResult, error)
-	CheckRedis(ctx context.Context, pattern string) (connected bool, keys []string, providerName string, err error)
+	CheckRedis(ctx context.Context, prefixes, channels, streams []string) (*RedisSnapshot, error)
 	CheckRabbitMQ(ctx context.Context, filters []string) ([]RabbitQueueInfo, error)
 	CheckRundeck(ctx context.Context, wildcard string) ([]RundeckJobInfo, []RundeckExecInfo, error)
-	CheckK8s(ctx context.Context, ns string, nameFilters []string, reqEnvs map[string][]string) ([]K8sDeployInfo, []K8sPodInfo, error)
+	CheckK8s(ctx context.Context, ns string, nameFilters []string, reqEnvs map[string][]string) (*K8sSnapshot, error)
 	FetchTargetedLogs(ctx context.Context, ns string, targets []K8sTarget, grep string, minutes, tailPerPod int, previous bool) ([]LogEntry, string, error)
 	BroadLogSearch(ctx context.Context, ns, textQuery string, apps []string, minutes, limit int) ([]LogEntry, string, error)
 }
@@ -76,14 +76,59 @@ type K8sDeployInfo struct {
 }
 
 type K8sPodInfo struct {
-	Name       string   `json:"name"`
-	Phase      string   `json:"phase"`
-	Ready      bool     `json:"ready"`
-	Restarts   int      `json:"restarts"`
-	StartedAt  string   `json:"started_at,omitempty"`
-	Age        string   `json:"age,omitempty"`
-	GitCommit  string   `json:"git_commit,omitempty"`
-	Containers []string `json:"-"`
+	Name           string   `json:"name"`
+	Phase          string   `json:"phase"`
+	Ready          bool     `json:"ready"`
+	Restarts       int      `json:"restarts"`
+	Reason         string   `json:"reason,omitempty"`
+	LastTerminated string   `json:"last_terminated,omitempty"`
+	Message        string   `json:"message,omitempty"`
+	StartedAt      string   `json:"started_at,omitempty"`
+	Age            string   `json:"age,omitempty"`
+	GitCommit      string   `json:"git_commit,omitempty"`
+	Containers     []string `json:"-"`
+}
+
+type K8sEventInfo struct {
+	Object   string `json:"object"`
+	Reason   string `json:"reason"`
+	Message  string `json:"message"`
+	Count    int    `json:"count,omitempty"`
+	LastSeen string `json:"last_seen,omitempty"`
+}
+
+type K8sSnapshot struct {
+	Deployments    []K8sDeployInfo `json:"deployments,omitempty"`
+	Pods           []K8sPodInfo    `json:"pods,omitempty"`
+	WarningEvents  []K8sEventInfo  `json:"warning_events,omitempty"`
+	EmptyEndpoints []string        `json:"empty_endpoints,omitempty"`
+}
+
+type RedisChannelInfo struct {
+	Name        string `json:"name"`
+	Subscribers int64  `json:"subscribers"`
+}
+
+type RedisStreamGroupInfo struct {
+	Name      string `json:"name"`
+	Consumers int64  `json:"consumers"`
+	Pending   int64  `json:"pending"`
+	Lag       int64  `json:"lag"`
+}
+
+type RedisStreamInfo struct {
+	Name   string                 `json:"name"`
+	Exists bool                   `json:"exists"`
+	Length int64                  `json:"length"`
+	Groups []RedisStreamGroupInfo `json:"groups,omitempty"`
+}
+
+type RedisSnapshot struct {
+	Connected bool               `json:"connected"`
+	Keys      []string           `json:"keys,omitempty"`
+	Channels  []RedisChannelInfo `json:"channels,omitempty"`
+	Streams   []RedisStreamInfo  `json:"streams,omitempty"`
+	Provider  string             `json:"provider"`
 }
 
 // Report is the unified Evidence Bundle produced for CLI, AI output, and local history.
@@ -192,6 +237,8 @@ type WorkspaceSpec struct {
 	RabbitMQQueues []string           `yaml:"rabbitmq_queues,omitempty" json:"rabbitmq_queues,omitempty"`
 	RundeckFilter  string             `yaml:"rundeck_filter,omitempty" json:"rundeck_filter,omitempty"`
 	RedisPrefixes  []string           `yaml:"redis_prefixes,omitempty" json:"redis_prefixes,omitempty"`
+	RedisChannels  []string           `yaml:"redis_channels,omitempty" json:"redis_channels,omitempty"`
+	RedisStreams   []string           `yaml:"redis_streams,omitempty" json:"redis_streams,omitempty"`
 }
 
 type WorkspaceMatch struct {

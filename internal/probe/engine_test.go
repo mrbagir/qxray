@@ -30,6 +30,10 @@ type fakeBackend struct {
 	logs           []LogEntry
 	deploys        []K8sDeployInfo
 	pods           []K8sPodInfo
+	k8sEvents      []K8sEventInfo
+	emptyEndpoints []string
+	redisChannels  []RedisChannelInfo
+	redisStreams   []RedisStreamInfo
 	used           []string
 }
 
@@ -58,12 +62,22 @@ func (f *fakeBackend) QueryDB(_ context.Context, dbAlias, sqlText string, args .
 	}
 	return &QueryResult{RowCount: 0, Provider: "direct:postgres:" + dbAlias}, nil
 }
-func (f *fakeBackend) CheckRedis(_ context.Context, pattern string) (bool, []string, string, error) {
+func (f *fakeBackend) CheckRedis(_ context.Context, prefixes, _, _ []string) (*RedisSnapshot, error) {
 	f.mu.Lock()
-	f.redisPatterns = append(f.redisPatterns, pattern)
+	f.redisPatterns = append(f.redisPatterns, prefixes...)
 	f.mu.Unlock()
 	f.record("direct:redis")
-	return true, []string{"key:" + pattern}, "direct:redis", nil
+	var keys []string
+	for _, p := range prefixes {
+		keys = append(keys, "key:"+p)
+	}
+	return &RedisSnapshot{
+		Connected: true,
+		Keys:      keys,
+		Channels:  f.redisChannels,
+		Streams:   f.redisStreams,
+		Provider:  "direct:redis",
+	}, nil
 }
 func (f *fakeBackend) CheckRabbitMQ(_ context.Context, _ []string) ([]RabbitQueueInfo, error) {
 	f.record("direct:rabbitmq")
@@ -76,12 +90,20 @@ func (f *fakeBackend) CheckRundeck(_ context.Context, _ string) ([]RundeckJobInf
 	f.record("direct:rundeck")
 	return nil, nil, nil
 }
-func (f *fakeBackend) CheckK8s(_ context.Context, _ string, _ []string, _ map[string][]string) ([]K8sDeployInfo, []K8sPodInfo, error) {
+func (f *fakeBackend) CheckK8s(_ context.Context, _ string, _ []string, _ map[string][]string) (*K8sSnapshot, error) {
 	f.record("direct:k8s")
-	if len(f.deploys) > 0 || len(f.pods) > 0 {
-		return f.deploys, f.pods, nil
+	if len(f.deploys) > 0 || len(f.pods) > 0 || len(f.k8sEvents) > 0 || len(f.emptyEndpoints) > 0 {
+		return &K8sSnapshot{
+			Deployments:    f.deploys,
+			Pods:           f.pods,
+			WarningEvents:  f.k8sEvents,
+			EmptyEndpoints: f.emptyEndpoints,
+		}, nil
 	}
-	return []K8sDeployInfo{{Name: "order-api", Desired: 1, Ready: 1}}, []K8sPodInfo{{Name: "order-api-1", Phase: "Running", Ready: true}}, nil
+	return &K8sSnapshot{
+		Deployments: []K8sDeployInfo{{Name: "order-api", Desired: 1, Ready: 1}},
+		Pods:        []K8sPodInfo{{Name: "order-api-1", Phase: "Running", Ready: true}},
+	}, nil
 }
 func (f *fakeBackend) FetchTargetedLogs(_ context.Context, _ string, targets []K8sTarget, grep string, _, tailPerPod int, previous bool) ([]LogEntry, string, error) {
 	f.mu.Lock()
@@ -556,5 +578,67 @@ func TestClusterLogsNormalizesLeadingTimestampsAndUUIDs(t *testing.T) {
 	clusters, _, _ := clusterLogs(logs)
 	if len(clusters) != 1 || clusters[0]["count"] != 3 {
 		t.Fatalf("expected 3 identical errors with different timestamps/UUIDs grouped into 1 cluster (count=3), got %+v", clusters)
+	}
+}
+
+func TestEngineK8sDeepDiagnosticsAndRedisPubSubStreams(t *testing.T) {
+	reg, _ := LoadRegistry("", "")
+	reg.Workspaces["payments"] = WorkspaceSpec{
+		Name:          "payments",
+		Match:         WorkspaceMatch{Prefixes: []string{"PAY-"}},
+		K8s:           WorkspaceK8sConfig{Deployments: []string{"pay-api"}},
+		RedisChannels: []string{"EXPORT_EVENTS"},
+		RedisStreams:  []string{"orders:stream"},
+	}
+	fb := &fakeBackend{
+		env:  "staging",
+		ns:   "staging",
+		caps: Capabilities{K8s: true, Redis: true, Logs: true},
+		deploys: []K8sDeployInfo{
+			{Name: "pay-api", Desired: 1, Ready: 1},
+		},
+		pods: []K8sPodInfo{
+			{Name: "pay-api-crash", Phase: "Running", Ready: false, Restarts: 4, Reason: "CrashLoopBackOff", LastTerminated: "OOMKilled (exit 137)"},
+			{Name: "pay-api-recovered", Phase: "Running", Ready: true, Restarts: 1, LastTerminated: "OOMKilled (exit 137)"},
+		},
+		k8sEvents: []K8sEventInfo{
+			{Object: "Pod/pay-api-crash", Reason: "BackOff", Message: "Back-off restarting failed container", Count: 5},
+		},
+		emptyEndpoints: []string{"pay-api-svc"},
+		redisChannels: []RedisChannelInfo{
+			{Name: "EXPORT_EVENTS", Subscribers: 0},
+		},
+		redisStreams: []RedisStreamInfo{
+			{
+				Name:   "orders:stream",
+				Exists: true,
+				Length: 120,
+				Groups: []RedisStreamGroupInfo{
+					{Name: "workers", Consumers: 0, Pending: 15, Lag: 40},
+				},
+			},
+		},
+	}
+
+	rep := NewEngine(fb, reg).Investigate(context.Background(), "PAY-100", "", false, nil)
+	if rep.Verdict.Status != "CRITICAL" {
+		t.Fatalf("expected CRITICAL verdict, got %+v", rep.Verdict)
+	}
+	wantCats := map[string]bool{
+		"K8S_POD":      false,
+		"K8S_ENDPOINT": false,
+		"K8S_EVENT":    false,
+		"REDIS_PUBSUB": false,
+		"REDIS_STREAM": false,
+	}
+	for _, f := range rep.Findings {
+		if _, ok := wantCats[f.Category]; ok {
+			wantCats[f.Category] = true
+		}
+	}
+	for cat, seen := range wantCats {
+		if !seen {
+			t.Fatalf("expected finding category %s, got findings=%+v", cat, rep.Findings)
+		}
 	}
 }

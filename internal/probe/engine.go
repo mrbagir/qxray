@@ -347,7 +347,8 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 						filters = append(filters, t.Deployment)
 					}
 				}
-				if _, pods, pErr := e.backend.CheckK8s(gctx, targetNS, filters, nil); pErr == nil && len(pods) > 0 {
+				if snap, pErr := e.backend.CheckK8s(gctx, targetNS, filters, nil); pErr == nil && snap != nil && len(snap.Pods) > 0 {
+					pods := snap.Pods
 					stageData["scanned_pods"] = pods[:min(len(pods), 10)]
 					cutoff := time.Now().Add(-time.Duration(lastMinutes) * time.Minute)
 					recentRestart := slices.ContainsFunc(pods, func(p K8sPodInfo) bool {
@@ -412,6 +413,11 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 				return e.runRabbitProbe(gctx, qFilters)
 			})
 		}
+		if caps.Redis && ws != nil && (len(ws.RedisChannels) > 0 || len(ws.RedisStreams) > 0) {
+			goStage(g, &mu, rep, func() (StageResult, []Finding, *Gap) {
+				return e.runRedisProbe(gctx, ws.RedisPrefixes, ws.RedisChannels, ws.RedisStreams)
+			})
+		}
 	}
 
 	_ = g.Wait()
@@ -431,12 +437,14 @@ func (e *Engine) runParallelStages(ctx context.Context, rep *Report, ws *Workspa
 		})
 	}
 
-	var queueFilters, redisPrefixes []string
+	var queueFilters, redisPrefixes, redisChannels, redisStreams []string
 	var rundeckFilter string
 	if ws != nil {
 		queueFilters = ws.RabbitMQQueues
 		rundeckFilter = ws.RundeckFilter
 		redisPrefixes = ws.RedisPrefixes
+		redisChannels = ws.RedisChannels
+		redisStreams = ws.RedisStreams
 	}
 
 	// Stages 3-5: Only run configured providers (zero-noise; skip global RabbitMQ scan during check unless workspace filters or --only rabbit)
@@ -444,7 +452,9 @@ func (e *Engine) runParallelStages(ctx context.Context, rep *Report, ws *Workspa
 		goStage(g, &mu, rep, func() (StageResult, []Finding, *Gap) { return e.runRabbitProbe(gctx, queueFilters) })
 	}
 	if only.want("redis") && caps.Redis {
-		goStage(g, &mu, rep, func() (StageResult, []Finding, *Gap) { return e.runRedisProbe(gctx, redisPrefixes) })
+		goStage(g, &mu, rep, func() (StageResult, []Finding, *Gap) {
+			return e.runRedisProbe(gctx, redisPrefixes, redisChannels, redisStreams)
+		})
 	}
 	if only.want("rundeck") && caps.Rundeck && strings.TrimSpace(rundeckFilter) != "" {
 		goStage(g, &mu, rep, func() (StageResult, []Finding, *Gap) { return e.runRundeckProbe(gctx, rundeckFilter) })

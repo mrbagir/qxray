@@ -163,6 +163,26 @@ func (c *K8sClient) ListDeployments(ctx context.Context, ns string, nameFilters 
 	return out, nil
 }
 
+type k8sContainerState struct {
+	Waiting *struct {
+		Reason  string `json:"reason"`
+		Message string `json:"message"`
+	} `json:"waiting"`
+	Terminated *struct {
+		Reason   string `json:"reason"`
+		ExitCode int    `json:"exitCode"`
+		Message  string `json:"message"`
+	} `json:"terminated"`
+}
+
+type k8sContainerStatus struct {
+	Name         string            `json:"name"`
+	Ready        bool              `json:"ready"`
+	RestartCount int               `json:"restartCount"`
+	State        k8sContainerState `json:"state"`
+	LastState    k8sContainerState `json:"lastState"`
+}
+
 func (c *K8sClient) ListPods(ctx context.Context, ns string, nameFilters []string) ([]probe.K8sPodInfo, error) {
 	targetNS := c.resolveNS(ns)
 	raw, err := c.doGet(ctx, "/api/v1/namespaces/"+url.PathEscape(targetNS)+"/pods")
@@ -183,12 +203,12 @@ func (c *K8sClient) ListPods(ctx context.Context, ns string, nameFilters []strin
 				} `json:"containers"`
 			} `json:"spec"`
 			Status struct {
-				Phase             string `json:"phase"`
-				StartTime         string `json:"startTime"`
-				ContainerStatuses []struct {
-					Ready        bool `json:"ready"`
-					RestartCount int  `json:"restartCount"`
-				} `json:"containerStatuses"`
+				Phase                 string               `json:"phase"`
+				Reason                string               `json:"reason"`
+				Message               string               `json:"message"`
+				StartTime             string               `json:"startTime"`
+				InitContainerStatuses []k8sContainerStatus `json:"initContainerStatuses"`
+				ContainerStatuses     []k8sContainerStatus `json:"containerStatuses"`
 			} `json:"status"`
 		} `json:"items"`
 	}
@@ -203,9 +223,34 @@ func (c *K8sClient) ListPods(ctx context.Context, ns string, nameFilters []strin
 		}
 		ready := len(it.Status.ContainerStatuses) > 0
 		restarts := 0
+		reason, lastTerm, msg := it.Status.Reason, "", it.Status.Message
+		inspectStatus := func(cs k8sContainerStatus, isInit bool) {
+			if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" {
+				r := cs.State.Waiting.Reason
+				if isInit {
+					r = "Init:" + r
+				}
+				reason = cmp.Or(reason, r)
+				msg = cmp.Or(msg, cs.State.Waiting.Message)
+			} else if cs.State.Terminated != nil && cs.State.Terminated.Reason != "" && cs.State.Terminated.ExitCode != 0 {
+				r := fmt.Sprintf("%s (exit %d)", cs.State.Terminated.Reason, cs.State.Terminated.ExitCode)
+				reason = cmp.Or(reason, r)
+				msg = cmp.Or(msg, cs.State.Terminated.Message)
+			}
+			if cs.LastState.Terminated != nil && cs.LastState.Terminated.Reason != "" {
+				lt := fmt.Sprintf("%s (exit %d)", cs.LastState.Terminated.Reason, cs.LastState.Terminated.ExitCode)
+				lastTerm = cmp.Or(lastTerm, lt)
+				msg = cmp.Or(msg, cs.LastState.Terminated.Message)
+			}
+		}
+		for _, cs := range it.Status.InitContainerStatuses {
+			restarts += cs.RestartCount
+			inspectStatus(cs, true)
+		}
 		for _, cs := range it.Status.ContainerStatuses {
 			ready = ready && cs.Ready
 			restarts += cs.RestartCount
+			inspectStatus(cs, false)
 		}
 		ctrNames := make([]string, 0, len(it.Spec.Containers))
 		for _, ctr := range it.Spec.Containers {
@@ -214,14 +259,20 @@ func (c *K8sClient) ListPods(ctx context.Context, ns string, nameFilters []strin
 			}
 		}
 		startedAt := firstNonEmpty(it.Status.StartTime, it.Metadata.CreationTimestamp)
+		if msg != "" {
+			msg = truncateStr(redact.Text(strings.TrimSpace(msg)), 220)
+		}
 		out = append(out, probe.K8sPodInfo{
-			Name:       it.Metadata.Name,
-			Phase:      it.Status.Phase,
-			Ready:      ready,
-			Restarts:   restarts,
-			StartedAt:  startedAt,
-			Age:        formatPodAge(startedAt),
-			Containers: ctrNames,
+			Name:           it.Metadata.Name,
+			Phase:          it.Status.Phase,
+			Ready:          ready,
+			Restarts:       restarts,
+			Reason:         reason,
+			LastTerminated: lastTerm,
+			Message:        msg,
+			StartedAt:      startedAt,
+			Age:            formatPodAge(startedAt),
+			Containers:     ctrNames,
 			GitCommit: firstNonEmpty(
 				it.Metadata.Annotations["app.openshift.io/vcs-ref"],
 				it.Metadata.Annotations["git.commit"],
@@ -230,6 +281,99 @@ func (c *K8sClient) ListPods(ctx context.Context, ns string, nameFilters []strin
 		})
 	}
 	return out, nil
+}
+
+// ListWarningEvents returns recent Warning events in the namespace (optionally filtered by involved object name).
+func (c *K8sClient) ListWarningEvents(ctx context.Context, ns string, nameFilters []string) ([]probe.K8sEventInfo, error) {
+	targetNS := c.resolveNS(ns)
+	raw, err := c.doGet(ctx, "/api/v1/namespaces/"+url.PathEscape(targetNS)+"/events?fieldSelector=type%3DWarning")
+	if err != nil {
+		return nil, err
+	}
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				CreationTimestamp string `json:"creationTimestamp"`
+			} `json:"metadata"`
+			InvolvedObject struct {
+				Kind string `json:"kind"`
+				Name string `json:"name"`
+			} `json:"involvedObject"`
+			Reason        string `json:"reason"`
+			Message       string `json:"message"`
+			Count         int    `json:"count"`
+			LastTimestamp string `json:"lastTimestamp"`
+			EventTime     string `json:"eventTime"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, err
+	}
+
+	cutoff := time.Now().UTC().Add(-24 * time.Hour)
+	out := make([]probe.K8sEventInfo, 0, min(len(list.Items), 12))
+	for _, it := range list.Items {
+		if len(nameFilters) > 0 && !matchesAnySubstr(it.InvolvedObject.Name, nameFilters) {
+			continue
+		}
+		lastSeen := firstNonEmpty(it.LastTimestamp, it.EventTime, it.Metadata.CreationTimestamp)
+		if t, tErr := time.Parse(time.RFC3339, lastSeen); tErr == nil && t.Before(cutoff) {
+			continue
+		}
+		obj := it.InvolvedObject.Name
+		if it.InvolvedObject.Kind != "" {
+			obj = it.InvolvedObject.Kind + "/" + obj
+		}
+		out = append(out, probe.K8sEventInfo{
+			Object:   obj,
+			Reason:   it.Reason,
+			Message:  truncateStr(redact.Text(strings.TrimSpace(it.Message)), 240),
+			Count:    it.Count,
+			LastSeen: lastSeen,
+		})
+	}
+	slices.SortFunc(out, func(a, b probe.K8sEventInfo) int { return cmp.Compare(b.LastSeen, a.LastSeen) })
+	return out[:min(len(out), 12)], nil
+}
+
+// ListEmptyEndpoints returns Service names matching nameFilters that have 0 ready endpoint addresses.
+func (c *K8sClient) ListEmptyEndpoints(ctx context.Context, ns string, nameFilters []string) ([]string, error) {
+	if len(nameFilters) == 0 {
+		return nil, nil
+	}
+	targetNS := c.resolveNS(ns)
+	raw, err := c.doGet(ctx, "/api/v1/namespaces/"+url.PathEscape(targetNS)+"/endpoints")
+	if err != nil {
+		return nil, err
+	}
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Name string `json:"name"`
+			} `json:"metadata"`
+			Subsets []struct {
+				Addresses []json.RawMessage `json:"addresses"`
+			} `json:"subsets"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, err
+	}
+	var empty []string
+	for _, it := range list.Items {
+		if !matchesAnySubstr(it.Metadata.Name, nameFilters) {
+			continue
+		}
+		readyAddrs := 0
+		for _, sub := range it.Subsets {
+			readyAddrs += len(sub.Addresses)
+		}
+		if readyAddrs == 0 {
+			empty = append(empty, it.Metadata.Name)
+		}
+	}
+	slices.Sort(empty)
+	return empty, nil
 }
 
 func formatPodAge(rfc3339 string) string {

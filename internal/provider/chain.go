@@ -94,13 +94,13 @@ func (c *Chain) QueryDB(ctx context.Context, dbAlias, sqlText string, args ...an
 	return res, nil
 }
 
-func (c *Chain) CheckRedis(ctx context.Context, pattern string) (bool, []string, string, error) {
-	res, err := c.Redis.ScanKeys(ctx, pattern, 30)
+func (c *Chain) CheckRedis(ctx context.Context, prefixes, channels, streams []string) (*probe.RedisSnapshot, error) {
+	snap, err := c.Redis.Inspect(ctx, prefixes, channels, streams, 30)
 	if err != nil {
-		return false, nil, "", err
+		return nil, err
 	}
 	c.recordUsed("direct:redis")
-	return res.Connected, res.Keys, res.Provider, nil
+	return snap, nil
 }
 
 func (c *Chain) CheckRabbitMQ(ctx context.Context, filters []string) ([]probe.RabbitQueueInfo, error) {
@@ -121,14 +121,36 @@ func (c *Chain) CheckRundeck(ctx context.Context, wildcard string) ([]probe.Rund
 	return jobs, running, nil
 }
 
-func (c *Chain) CheckK8s(ctx context.Context, ns string, nameFilters []string, reqEnvs map[string][]string) ([]probe.K8sDeployInfo, []probe.K8sPodInfo, error) {
+func (c *Chain) CheckK8s(ctx context.Context, ns string, nameFilters []string, reqEnvs map[string][]string) (*probe.K8sSnapshot, error) {
 	deploys, err := c.K8s.ListDeployments(ctx, ns, nameFilters, reqEnvs)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	pods, _ := c.K8s.ListPods(ctx, ns, nameFilters)
+	snap := &probe.K8sSnapshot{Deployments: deploys}
+	var g errgroup.Group
+	g.Go(func() error {
+		if pods, pErr := c.K8s.ListPods(ctx, ns, nameFilters); pErr == nil {
+			snap.Pods = pods
+		}
+		return nil
+	})
+	g.Go(func() error {
+		if evs, eErr := c.K8s.ListWarningEvents(ctx, ns, nameFilters); eErr == nil {
+			snap.WarningEvents = evs
+		}
+		return nil
+	})
+	if len(nameFilters) > 0 {
+		g.Go(func() error {
+			if empty, epErr := c.K8s.ListEmptyEndpoints(ctx, ns, nameFilters); epErr == nil {
+				snap.EmptyEndpoints = empty
+			}
+			return nil
+		})
+	}
+	_ = g.Wait()
 	c.recordUsed("direct:k8s")
-	return deploys, pods, nil
+	return snap, nil
 }
 
 // FetchTargetedLogs prioritizes live Kubernetes pod logs for workspace/app-specific searches,

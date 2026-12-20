@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -495,5 +496,65 @@ func TestK8sFetchPodLogsPreservesMultilineStackTraceAndStripsANSI(t *testing.T) 
 	}
 	if strings.Contains(allText, "next unrelated request") {
 		t.Fatalf("expected post-stacktrace unrelated line excluded, got:\n%s", allText)
+	}
+}
+
+func TestK8sCrashReasonEventsAndEmptyEndpoints(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "none"))
+	now := time.Now().UTC().Format(time.RFC3339)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/pods"):
+			_, _ = w.Write([]byte(`{"items":[
+				{"metadata":{"name":"pay-api-1"},"spec":{"containers":[{"name":"app"}]},"status":{
+					"phase":"Running","startTime":"` + now + `",
+					"containerStatuses":[{"name":"app","ready":false,"restartCount":3,
+						"state":{"waiting":{"reason":"CrashLoopBackOff","message":"back-off 5m0s restarting failed container"}},
+						"lastState":{"terminated":{"reason":"OOMKilled","exitCode":137}}
+					}]
+				}},
+				{"metadata":{"name":"pay-init-1"},"spec":{"containers":[{"name":"app"}]},"status":{
+					"phase":"Pending","startTime":"` + now + `",
+					"initContainerStatuses":[{"name":"migrate","ready":false,"restartCount":1,
+						"state":{"waiting":{"reason":"ImagePullBackOff","message":"pull access denied"}}
+					}]
+				}}
+			]}`))
+		case strings.Contains(r.URL.Path, "/events"):
+			_, _ = w.Write([]byte(`{"items":[
+				{"involvedObject":{"kind":"Pod","name":"pay-api-1"},"reason":"BackOff","message":"Back-off restarting","count":4,"lastTimestamp":"` + now + `"},
+				{"involvedObject":{"kind":"Pod","name":"unrelated-9"},"reason":"Unhealthy","message":"probe failed","count":2,"lastTimestamp":"` + now + `"}
+			]}`))
+		case strings.HasSuffix(r.URL.Path, "/endpoints"):
+			_, _ = w.Write([]byte(`{"items":[
+				{"metadata":{"name":"pay-api"},"subsets":[]},
+				{"metadata":{"name":"pay-healthy"},"subsets":[{"addresses":[{"ip":"10.0.0.5"}]}]}
+			]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewK8sClient(config.EnvProfile{Name: "staging", K8SServer: srv.URL, K8SToken: "tok", K8SNamespace: "staging"})
+	pods, err := c.ListPods(context.Background(), "staging", []string{"pay"})
+	if err != nil || len(pods) != 2 {
+		t.Fatalf("ListPods got len=%d err=%v", len(pods), err)
+	}
+	if pods[0].Reason != "CrashLoopBackOff" || pods[0].LastTerminated != "OOMKilled (exit 137)" {
+		t.Fatalf("unexpected crash reason/lastTerminated: %+v", pods[0])
+	}
+	if pods[1].Reason != "Init:ImagePullBackOff" {
+		t.Fatalf("expected Init:ImagePullBackOff, got %+v", pods[1])
+	}
+
+	evs, err := c.ListWarningEvents(context.Background(), "staging", []string{"pay"})
+	if err != nil || len(evs) != 1 || evs[0].Object != "Pod/pay-api-1" || evs[0].Reason != "BackOff" {
+		t.Fatalf("unexpected warning events: %+v err=%v", evs, err)
+	}
+
+	empty, err := c.ListEmptyEndpoints(context.Background(), "staging", []string{"pay"})
+	if err != nil || !slices.Equal(empty, []string{"pay-api"}) {
+		t.Fatalf("expected empty endpoint [pay-api], got %v err=%v", empty, err)
 	}
 }

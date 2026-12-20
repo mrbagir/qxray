@@ -186,6 +186,8 @@ func mergeWorkspaces(parent, child WorkspaceSpec) WorkspaceSpec {
 		RabbitMQQueues: appendUnique(parent.RabbitMQQueues, child.RabbitMQQueues),
 		RundeckFilter:  cmp.Or(child.RundeckFilter, parent.RundeckFilter),
 		RedisPrefixes:  appendUnique(parent.RedisPrefixes, child.RedisPrefixes),
+		RedisChannels:  appendUnique(parent.RedisChannels, child.RedisChannels),
+		RedisStreams:   appendUnique(parent.RedisStreams, child.RedisStreams),
 	}
 	return out
 }

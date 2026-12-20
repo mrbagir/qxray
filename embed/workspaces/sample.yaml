@@ -89,4 +89,9 @@ rabbitmq_queues:
   - "orders"
 redis_prefixes:
   - "order:*"
+# Optional: detect 0-subscriber Pub/Sub channels (exact name or wildcard) and Stream consumer lag
+redis_channels:
+  - "order:events"
+redis_streams:
+  - "orders:stream"
 rundeck_filter: ""

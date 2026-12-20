@@ -199,51 +199,84 @@ func (e *Engine) runRabbitProbe(ctx context.Context, filters []string) (StageRes
 	}, findings, nil
 }
 
-func (e *Engine) runRedisProbe(ctx context.Context, prefixes []string) (StageResult, []Finding, *Gap) {
+func (e *Engine) runRedisProbe(ctx context.Context, prefixes, channels, streams []string) (StageResult, []Finding, *Gap) {
 	start := time.Now()
-	patterns := prefixes
-	if len(patterns) == 0 {
-		patterns = []string{""}
+	snap, err := e.backend.CheckRedis(ctx, prefixes, channels, streams)
+	if err != nil {
+		st, gap := failStage("4. Redis Cache", SeverityWarn, "Redis unreachable: "+err.Error(), time.Since(start),
+			"redis", "unreachable", "Check REDIS_URL or REDIS_ADDR in .env and verify with 'qxray doctor'.")
+		return st, nil, gap
+	}
+	if snap == nil {
+		snap = &RedisSnapshot{}
 	}
 
-	var keys []string
-	seen := make(map[string]struct{})
-	okAll := true
-	prov := ""
-	for _, pat := range patterns {
-		ok, batch, p, err := e.backend.CheckRedis(ctx, pat)
-		if err != nil {
-			st, gap := failStage("4. Redis Cache", SeverityWarn, "Redis unreachable: "+err.Error(), time.Since(start),
-				"redis", "unreachable", "Check REDIS_URL or REDIS_ADDR in .env and verify with 'qxray doctor'.")
-			return st, nil, gap
+	status := SeverityOK
+	var findings []Finding
+	if !snap.Connected {
+		status = SeverityCrit
+	}
+	for _, ch := range snap.Channels {
+		if ch.Subscribers == 0 {
+			status = SeverityCrit
+			findings = append(findings, Finding{
+				Severity: SeverityCrit,
+				Category: "REDIS_PUBSUB",
+				Message:  fmt.Sprintf("Redis Pub/Sub channel %s has 0 active subscribers.", ch.Name),
+			})
 		}
-		if !ok {
-			okAll = false
-		}
-		if p != "" {
-			prov = p
-		}
-		for _, k := range batch {
-			if _, dup := seen[k]; dup {
-				continue
+	}
+	for _, s := range snap.Streams {
+		if !s.Exists {
+			if status != SeverityCrit {
+				status = SeverityWarn
 			}
-			seen[k] = struct{}{}
-			keys = append(keys, k)
+			findings = append(findings, Finding{
+				Severity: SeverityWarn,
+				Category: "REDIS_STREAM",
+				Message:  fmt.Sprintf("Redis stream %s does not exist or has no entries/consumer groups.", s.Name),
+			})
+			continue
+		}
+		for _, g := range s.Groups {
+			if g.Consumers == 0 && (g.Pending > 0 || g.Lag > 0) {
+				status = SeverityCrit
+				findings = append(findings, Finding{
+					Severity: SeverityCrit,
+					Category: "REDIS_STREAM",
+					Message:  fmt.Sprintf("Redis stream %s group %s has 0 active consumers (pending=%d, lag=%d).", s.Name, g.Name, g.Pending, g.Lag),
+				})
+			} else if g.Pending > 50 || g.Lag > 100 {
+				if status != SeverityCrit {
+					status = SeverityWarn
+				}
+				findings = append(findings, Finding{
+					Severity: SeverityWarn,
+					Category: "REDIS_STREAM",
+					Message:  fmt.Sprintf("Redis stream %s group %s has high backlog (pending=%d, lag=%d, consumers=%d).", s.Name, g.Name, g.Pending, g.Lag, g.Consumers),
+				})
+			}
 		}
 	}
 
-	st := SeverityOK
-	if !okAll {
-		st = SeverityCrit
+	data := map[string]any{"keys": snap.Keys}
+	summary := fmt.Sprintf("connected=%v matched_keys=%d", snap.Connected, len(snap.Keys))
+	if len(snap.Channels) > 0 {
+		data["channels"] = snap.Channels
+		summary += fmt.Sprintf(" channels=%d", len(snap.Channels))
+	}
+	if len(snap.Streams) > 0 {
+		data["streams"] = snap.Streams
+		summary += fmt.Sprintf(" streams=%d", len(snap.Streams))
 	}
 	return StageResult{
 		Name:       "4. Redis Cache",
-		Status:     st,
-		Provider:   prov,
-		Summary:    fmt.Sprintf("connected=%v matched_keys=%d", okAll, len(keys)),
-		Data:       map[string]any{"keys": keys},
+		Status:     status,
+		Provider:   snap.Provider,
+		Summary:    summary,
+		Data:       data,
 		DurationMs: time.Since(start).Milliseconds(),
-	}, nil, nil
+	}, findings, nil
 }
 
 func (e *Engine) runRundeckProbe(ctx context.Context, filter string) (StageResult, []Finding, *Gap) {
@@ -275,12 +308,17 @@ func (e *Engine) runRundeckProbe(ctx context.Context, filter string) (StageResul
 
 func (e *Engine) runK8sHealthProbe(ctx context.Context, ns string, filters []string, reqEnvs map[string][]string) (StageResult, []Finding, *Gap) {
 	start := time.Now()
-	deploys, pods, err := e.backend.CheckK8s(ctx, ns, filters, reqEnvs)
+	snap, err := e.backend.CheckK8s(ctx, ns, filters, reqEnvs)
 	if err != nil {
 		st, gap := failStage("6. Kubernetes & Logs", SeverityWarn, "Kubernetes API unreachable: "+err.Error(), time.Since(start),
 			"direct.k8s", "unreachable", "Configure ~/.kube/config or set K8S_SERVER / K8S_TOKEN (or K8S_USER + K8S_PASSWORD) in .env and run 'qxray doctor'.")
 		return st, nil, gap
 	}
+	if snap == nil {
+		snap = &K8sSnapshot{}
+	}
+	deploys, pods := snap.Deployments, snap.Pods
+	targetNS := cmp.Or(strings.TrimSpace(ns), e.backend.Namespace(), "default")
 
 	const maxK8sFindings = 10
 	var findings []Finding
@@ -305,26 +343,99 @@ func (e *Engine) runK8sHealthProbe(ctx context.Context, ns string, filters []str
 	}
 	for _, p := range pods {
 		if !p.Ready || p.Phase != "Running" {
+			sev := SeverityWarn
+			if isCriticalPodReason(p.Reason) || isCriticalPodReason(p.LastTerminated) {
+				sev = SeverityCrit
+				status = SeverityCrit
+			} else if status != SeverityCrit {
+				status = SeverityWarn
+			}
+			detail := fmt.Sprintf("Pod %s phase=%s ready=%v restarts=%d", p.Name, p.Phase, p.Ready, p.Restarts)
+			if p.Reason != "" {
+				detail += " reason=" + p.Reason
+			}
+			if p.LastTerminated != "" {
+				detail += " last_terminated=" + p.LastTerminated
+			}
+			if p.Message != "" {
+				detail += " (" + p.Message + ")"
+			}
+			addFinding(Finding{Severity: sev, Category: "K8S_POD", Message: detail})
+		} else if p.Restarts > 0 && isCriticalPodReason(p.LastTerminated) {
 			if status != SeverityCrit {
 				status = SeverityWarn
 			}
-			addFinding(Finding{Severity: SeverityWarn, Category: "K8S_POD", Message: fmt.Sprintf("Pod %s phase=%s ready=%v restarts=%d", p.Name, p.Phase, p.Ready, p.Restarts)})
+			addFinding(Finding{
+				Severity: SeverityWarn,
+				Category: "K8S_POD",
+				Message:  fmt.Sprintf("Pod %s restarted (%d×): last_terminated=%s", p.Name, p.Restarts, p.LastTerminated),
+			})
 		}
+	}
+	for _, svc := range snap.EmptyEndpoints {
+		status = SeverityCrit
+		addFinding(Finding{
+			Severity: SeverityCrit,
+			Category: "K8S_ENDPOINT",
+			Message:  fmt.Sprintf("Service %s has 0 ready endpoints in namespace %s.", svc, targetNS),
+		})
+	}
+	for _, ev := range snap.WarningEvents {
+		if !isHighSignalK8sEvent(ev.Reason) {
+			continue
+		}
+		if status != SeverityCrit {
+			status = SeverityWarn
+		}
+		addFinding(Finding{
+			Severity: SeverityWarn,
+			Category: "K8S_EVENT",
+			Message:  fmt.Sprintf("K8s Warning %s on %s (%dx): %s", ev.Reason, ev.Object, max(ev.Count, 1), ev.Message),
+		})
 	}
 	if suppressed > 0 {
 		findings = append(findings, Finding{
 			Severity: status,
 			Category: "K8S_POD",
-			Message:  fmt.Sprintf("... and %d more unhealthy deployment(s)/pod(s) in namespace %s (omitted for brevity).", suppressed, cmp.Or(strings.TrimSpace(ns), e.backend.Namespace(), "default")),
+			Message:  fmt.Sprintf("... and %d more Kubernetes finding(s) in namespace %s (omitted for brevity).", suppressed, targetNS),
 		})
 	}
 
+	data := map[string]any{"deployments": deploys, "pods": pods}
+	summary := fmt.Sprintf("%d deployment(s), %d pod(s) in namespace %s", len(deploys), len(pods), targetNS)
+	if len(snap.WarningEvents) > 0 {
+		data["warning_events"] = snap.WarningEvents
+		summary += fmt.Sprintf(", %d warning event(s)", len(snap.WarningEvents))
+	}
+	if len(snap.EmptyEndpoints) > 0 {
+		data["empty_endpoints"] = snap.EmptyEndpoints
+		summary += fmt.Sprintf(", %d empty endpoint(s)", len(snap.EmptyEndpoints))
+	}
 	return StageResult{
 		Name:       "6. Kubernetes & Logs",
 		Status:     status,
 		Provider:   "direct:k8s",
-		Summary:    fmt.Sprintf("%d deployment(s), %d pod(s) in namespace %s", len(deploys), len(pods), cmp.Or(strings.TrimSpace(ns), e.backend.Namespace(), "default")),
-		Data:       map[string]any{"deployments": deploys, "pods": pods},
+		Summary:    summary,
+		Data:       data,
 		DurationMs: time.Since(start).Milliseconds(),
 	}, findings, nil
+}
+
+func isCriticalPodReason(reason string) bool {
+	u := strings.ToUpper(reason)
+	for _, tok := range []string{"OOMKILLED", "CRASHLOOPBACKOFF", "IMAGEPULLBACKOFF", "ERRIMAGEPULL", "CREATECONTAINERCONFIGERROR", "CREATECONTAINERERROR", "INVALIDIMAGENAME"} {
+		if strings.Contains(u, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHighSignalK8sEvent(reason string) bool {
+	switch reason {
+	case "OOMKilling", "BackOff", "Failed", "FailedScheduling", "FailedMount", "Unhealthy", "FailedCreate", "FailedAttachVolume":
+		return true
+	default:
+		return false
+	}
 }

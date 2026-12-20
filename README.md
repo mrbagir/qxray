@@ -134,9 +134,9 @@ AI Evidence Bundle (`qxray check ORD-42001 --env staging -w orders --format ai`)
 Any environment name is supported via `--env <name>` (e.g. `local`, `dev`, `staging`, `uat`, `prod`). Each key resolves `<KEY>_<ENV>` first, falling back to unscoped keys (`DATABASE_URL`, `REDIS_URL`, `~/.kube/config`, etc.) for non-isolated environments:
 
 * **SQL Database (PostgreSQL & MySQL/MariaDB)**: `DB_<ENV>_URL` / `DB_<ENV>_DSN` / `DATABASE_URL` / `MYSQL_DSN`, or host fields (`DB_<ENV>_HOST`, `PORT`, `USER`, `PASSWORD`, `NAME`, `DRIVER`). Define extra DB aliases with `DB_<ENV>_<ALIAS>_NAME` or `DB_<ENV>_<ALIAS>_URL`.
-* **Kubernetes / OpenShift**: auto-uses `~/.kube/config` (server, token/client-cert, active namespace), or override with `K8S_SERVER`, `K8S_TOKEN`, `K8S_NS_<ENV>`, `K8S_CONTEXT_<ENV>`. Optional OpenShift OAuth & Web Console 443 failover via `K8S_USER`, `K8S_PASSWORD`, `K8S_CONSOLE_URL`, `K8S_IDP`, `K8S_FALLBACK_*`.
+* **Kubernetes / OpenShift**: auto-uses `~/.kube/config` (server, token/client-cert, active namespace), or override with `K8S_SERVER`, `K8S_TOKEN`, `K8S_NS_<ENV>`, `K8S_CONTEXT_<ENV>`. Inspects pod crash reasons (`OOMKilled`, `CrashLoopBackOff`, `ImagePullBackOff`), K8s Warning Events, empty Service Endpoints, and optional OpenShift OAuth & Web Console 443 failover via `K8S_USER`, `K8S_PASSWORD`, `K8S_CONSOLE_URL`, `K8S_IDP`, `K8S_FALLBACK_*`.
 * **Log Aggregators**: configure any combination of **Grafana Loki** (`LOKI_URL`), **Kibana** (`KIBANA_URL`), **Elasticsearch** (`ELASTIC_URL`, `ELASTIC_API_KEY`), or **HyperDX / ClickHouse** (`HYPERDX_URL` + `HYPERDX_API_KEY`, `CLICKHOUSE_URL`). Override default routing order with `QXRAY_LOG_PROVIDER`.
-* **Cache / Queue / Scheduler** *(all optional)*: `REDIS_URL` / `REDIS_ADDR`, `RABBITMQ_MGMT_URL`, `RUNDECK_URL` + `RUNDECK_TOKEN`.
+* **Cache / Queue / Scheduler** *(all optional)*: **Redis** (`REDIS_URL` / `REDIS_ADDR`, keys + Pub/Sub `NUMSUB` + Stream consumer group lag), `RABBITMQ_MGMT_URL`, `RUNDECK_URL` + `RUNDECK_TOKEN`.
 * **Production Isolation**: environments starting with `prod` (or listed in `QXRAY_ISOLATED_ENVS`) never inherit unscoped credentials or `~/.kube/config` unless `K8S_CONTEXT_<ENV>` is set explicitly.
 
 ---

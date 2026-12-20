@@ -1,11 +1,15 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/mrbagir/qxray/internal/config"
+	"github.com/mrbagir/qxray/internal/probe"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -19,12 +23,6 @@ func init() {
 
 type RedisClient struct {
 	profile config.EnvProfile
-}
-
-type RedisCheckResult struct {
-	Connected bool     `json:"connected"`
-	Keys      []string `json:"keys,omitempty"`
-	Provider  string   `json:"provider"`
 }
 
 func NewRedisClient(p config.EnvProfile) *RedisClient {
@@ -72,12 +70,13 @@ func (c *RedisClient) Ping(ctx context.Context) error {
 	return rdb.Ping(tctx).Err()
 }
 
-func (c *RedisClient) ScanKeys(ctx context.Context, pattern string, limit int) (*RedisCheckResult, error) {
+// Inspect runs strictly read-only Redis diagnostics: PING, SCAN prefixes, PUBSUB NUMSUB/CHANNELS, and XLEN/XINFO GROUPS.
+func (c *RedisClient) Inspect(ctx context.Context, prefixes, channels, streams []string, keyLimit int) (*probe.RedisSnapshot, error) {
 	if !c.Configured() {
 		return nil, fmt.Errorf("redis not configured")
 	}
-	if limit <= 0 {
-		limit = 30
+	if keyLimit <= 0 {
+		keyLimit = 30
 	}
 	rdb, err := c.newClient()
 	if err != nil {
@@ -85,7 +84,7 @@ func (c *RedisClient) ScanKeys(ctx context.Context, pattern string, limit int) (
 	}
 	defer rdb.Close()
 
-	tctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	if err := rdb.Ping(tctx).Err(); err != nil {
@@ -93,14 +92,28 @@ func (c *RedisClient) ScanKeys(ctx context.Context, pattern string, limit int) (
 	}
 
 	keys := make([]string, 0)
-	if pattern != "" {
+	seenKeys := make(map[string]struct{})
+	for _, pat := range prefixes {
+		pat = strings.TrimSpace(pat)
+		if pat == "" {
+			continue
+		}
 		var cursor uint64
-		for len(keys) < limit {
-			batch, next, err := rdb.Scan(tctx, cursor, pattern, 100).Result()
+		for len(keys) < keyLimit {
+			batch, next, err := rdb.Scan(tctx, cursor, pat, 100).Result()
 			if err != nil {
 				return nil, err
 			}
-			keys = append(keys, batch[:min(len(batch), limit-len(keys))]...)
+			for _, k := range batch {
+				if len(keys) >= keyLimit {
+					break
+				}
+				if _, dup := seenKeys[k]; dup {
+					continue
+				}
+				seenKeys[k] = struct{}{}
+				keys = append(keys, k)
+			}
 			cursor = next
 			if cursor == 0 {
 				break
@@ -108,9 +121,76 @@ func (c *RedisClient) ScanKeys(ctx context.Context, pattern string, limit int) (
 		}
 	}
 
-	return &RedisCheckResult{
+	var chInfos []probe.RedisChannelInfo
+	if len(channels) > 0 {
+		exact := make([]string, 0, len(channels))
+		seenCh := make(map[string]bool)
+		addExact := func(name string) {
+			if name != "" && !seenCh[name] {
+				seenCh[name] = true
+				exact = append(exact, name)
+			}
+		}
+		for _, ch := range channels {
+			ch = strings.TrimSpace(ch)
+			if ch == "" {
+				continue
+			}
+			if strings.ContainsAny(ch, "*?[") {
+				matched, cErr := rdb.PubSubChannels(tctx, ch).Result()
+				if cErr == nil && len(matched) > 0 {
+					for _, m := range matched {
+						addExact(m)
+					}
+				} else if cErr == nil {
+					chInfos = append(chInfos, probe.RedisChannelInfo{Name: ch, Subscribers: 0})
+				}
+			} else {
+				addExact(ch)
+			}
+		}
+		if len(exact) > 0 {
+			if counts, nErr := rdb.PubSubNumSub(tctx, exact...).Result(); nErr == nil {
+				for _, name := range exact {
+					chInfos = append(chInfos, probe.RedisChannelInfo{Name: name, Subscribers: counts[name]})
+				}
+			}
+		}
+		slices.SortFunc(chInfos, func(a, b probe.RedisChannelInfo) int { return cmp.Compare(a.Name, b.Name) })
+	}
+
+	var streamInfos []probe.RedisStreamInfo
+	for _, sName := range streams {
+		sName = strings.TrimSpace(sName)
+		if sName == "" {
+			continue
+		}
+		info := probe.RedisStreamInfo{Name: sName}
+		length, lErr := rdb.XLen(tctx, sName).Result()
+		if lErr == nil {
+			info.Length = length
+			if groups, gErr := rdb.XInfoGroups(tctx, sName).Result(); gErr == nil {
+				info.Exists = true
+				for _, g := range groups {
+					info.Groups = append(info.Groups, probe.RedisStreamGroupInfo{
+						Name:      g.Name,
+						Consumers: g.Consumers,
+						Pending:   g.Pending,
+						Lag:       g.Lag,
+					})
+				}
+			} else if length > 0 {
+				info.Exists = true
+			}
+		}
+		streamInfos = append(streamInfos, info)
+	}
+
+	return &probe.RedisSnapshot{
 		Connected: true,
 		Keys:      keys,
+		Channels:  chInfos,
+		Streams:   streamInfos,
 		Provider:  "direct:redis",
 	}, nil
 }
