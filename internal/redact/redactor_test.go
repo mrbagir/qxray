@@ -1,6 +1,7 @@
 package redact
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -39,5 +40,35 @@ func TestText(t *testing.T) {
 				t.Fatalf("expected %q in output, got %s", tc.want, out)
 			}
 		})
+	}
+}
+
+func TestJSONPreservesValidEscaping(t *testing.T) {
+	payload := struct {
+		Event    string `json:"event"`
+		Password string `json:"password"`
+		Safe     string `json:"error_message"`
+	}{
+		Event:    `{"level":"info","message":"request with auth_u: svc and auth_p: TopSecret99!","next":"ok"}`,
+		Password: `my\"secret\pass`,
+		Safe:     "Error payment: Invalid Transaction Type",
+	}
+	raw, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := JSON(raw)
+	if !json.Valid(out) {
+		t.Fatalf("expected valid JSON after redaction, got:\n%s", string(out))
+	}
+	if strings.Contains(string(out), "TopSecret99!") || strings.Contains(string(out), "secret") {
+		t.Fatalf("secret leaked in redacted JSON:\n%s", string(out))
+	}
+	var decoded map[string]string
+	if err := json.Unmarshal(out, &decoded); err != nil {
+		t.Fatalf("failed to unmarshal redacted JSON: %v", err)
+	}
+	if decoded["password"] != "<REDACTED>" || !strings.Contains(decoded["event"], "auth_p: <REDACTED>") || decoded["error_message"] != payload.Safe {
+		t.Fatalf("unexpected decoded JSON: %+v", decoded)
 	}
 }

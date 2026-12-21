@@ -1,6 +1,11 @@
 package redact
 
-import "regexp"
+import (
+	"bytes"
+	"encoding/json"
+	"regexp"
+	"strings"
+)
 
 var (
 	jwtRe          = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{8,})`)
@@ -11,6 +16,7 @@ var (
 	authHeaderRe   = regexp.MustCompile(`(?i)(Authorization["']?\s*[:=]\s*["']?)(Basic\s+[A-Za-z0-9+/=]+)`)
 	cookieHeaderRe = regexp.MustCompile(`(?i)((?:Set-)?Cookie["']?\s*[:=]\s*["']?)([^\r\n"}{]+)`)
 	curlBasicRe    = regexp.MustCompile(`(\s(?:-u|--user)\s+['"]?[^:\s'"]+:)(?:[^'"\s]+)`)
+	sensitiveKeyRe = regexp.MustCompile(`(?i)^(?:[a-z0-9_-]*(?:password|passwd|secret|api[-_]?key|private[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|session[-_]?token|k8s[-_]?token|auth_p|auth_pass|basic_auth)|token|pass|authorization|cookie|set-cookie)$`)
 )
 
 // Text masks JWTs, Bearer/Basic auth headers, cookies, curl credentials, DSN/URL passwords, and secret key-values.
@@ -28,6 +34,84 @@ func Text(s string) string {
 	return kvSecretRe.ReplaceAllString(out, "${1}<REDACTED>")
 }
 
+// JSON redacts string values inside valid serialized JSON while preserving key order and valid JSON escaping.
+func JSON(raw []byte) []byte {
+	var out bytes.Buffer
+	out.Grow(len(raw))
+	lastKeySensitive := false
+
+	for i := 0; i < len(raw); {
+		ch := raw[i]
+		if ch != '"' {
+			out.WriteByte(ch)
+			switch ch {
+			case ',', '{', '[', '}', ']':
+				lastKeySensitive = false
+			}
+			i++
+			continue
+		}
+
+		// Locate matching unescaped closing quote.
+		j := i + 1
+		for ; j < len(raw); j++ {
+			if raw[j] == '\\' {
+				j++
+				continue
+			}
+			if raw[j] == '"' {
+				break
+			}
+		}
+		if j >= len(raw) {
+			out.Write(raw[i:])
+			break
+		}
+		tok := raw[i : j+1]
+		i = j + 1
+
+		// Peek past whitespace to see if this string is an object key.
+		k := i
+		for k < len(raw) && (raw[k] == ' ' || raw[k] == '\t' || raw[k] == '\n' || raw[k] == '\r') {
+			k++
+		}
+		isKey := k < len(raw) && raw[k] == ':'
+
+		var val string
+		if json.Unmarshal(tok, &val) != nil {
+			out.Write(tok)
+			lastKeySensitive = false
+			continue
+		}
+		if isKey {
+			out.Write(tok)
+			lastKeySensitive = sensitiveKeyRe.MatchString(val)
+			continue
+		}
+
+		if lastKeySensitive && strings.TrimSpace(val) != "" {
+			val = "<REDACTED>"
+		} else {
+			val = Text(val)
+		}
+		lastKeySensitive = false
+		writeJSONString(&out, val)
+	}
+	return out.Bytes()
+}
+
+func writeJSONString(dst *bytes.Buffer, s string) {
+	var tmp bytes.Buffer
+	enc := json.NewEncoder(&tmp)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(s) == nil {
+		dst.Write(bytes.TrimSuffix(tmp.Bytes(), []byte{'\n'}))
+		return
+	}
+	b, _ := json.Marshal(s)
+	dst.Write(b)
+}
+
 // Any recursively redacts string values inside maps and slices.
 func Any(v any) any {
 	switch x := v.(type) {
@@ -36,6 +120,10 @@ func Any(v any) any {
 	case map[string]any:
 		cp := make(map[string]any, len(x))
 		for k, val := range x {
+			if s, ok := val.(string); ok && sensitiveKeyRe.MatchString(k) && strings.TrimSpace(s) != "" {
+				cp[k] = "<REDACTED>"
+				continue
+			}
 			cp[k] = Any(val)
 		}
 		return cp

@@ -77,7 +77,7 @@ func FormatJSON(v any, indent bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return redact.Text(string(b)), nil
+	return string(redact.JSON(b)), nil
 }
 
 // SaveHistory persists a JSON snapshot into <configDir>/history/<runID>.json.
