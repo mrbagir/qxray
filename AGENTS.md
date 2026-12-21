@@ -6,8 +6,8 @@ When the user asks to investigate an incident, entity ID, trace ID, or service e
 
 1. **Run `qxray` first with `--format ai`** (never bypass it with ad-hoc `psql` / `mysql` / `kubectl` commands unless filling a specific gap):
    - Entity / ID / reference: `qxray check <id|ref> --env <env> [-w <workspace>] [--only stages] --format ai`
-   - Trace / correlation / UUID: `qxray trace <trace_id> --env <env> --last 3h --format ai` (widen to `24h` / `7d` if empty)
-   - Recent errors or log search: `qxray recent --last 30m --env <env> [-w <workspace>|--app <svc>] [--grep <pattern>] --format ai`
+   - Trace / correlation / UUID: `qxray trace <trace_id> --env <env> [--app <svc1,svc2>] --last 3h --format ai` (widen to `24h` / `7d` if empty; pass `--app` for live K8s pod logs)
+   - Recent errors or log search: `qxray recent --last 30m --env <env> [-w <workspace>|--app <svc1,svc2>] [--grep <pattern>] --format ai`
    - Ad-hoc read-only SQL comparison: `qxray query "<SELECT ...>" --env <env> [--db <alias>] [--limit 50] --format ai`
    - Pass `-p` (`--previous`) to inspect previous terminated container logs on crashloops.
 

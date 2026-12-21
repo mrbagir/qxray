@@ -137,8 +137,9 @@ func (e *Engine) Investigate(ctx context.Context, rawInput, workspaceHint string
 	return rep
 }
 
-// Trace starts from a trace/request/correlation ID via broad log search, extracts entity IDs/apps, then runs configured probes.
-func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint string, lastMinutes int) *Report {
+// Trace starts from a trace/request/correlation ID via targeted K8s pod logs (when --app is set)
+// or broad log search, extracts entity IDs/apps, then runs configured probes.
+func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint, appFilter string, lastMinutes int) *Report {
 	start := time.Now()
 	if lastMinutes <= 0 {
 		lastMinutes = 180
@@ -156,6 +157,13 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint string, lastM
 
 	wsHint := e.registry.ResolveWorkspace(workspaceHint, "", "", nil)
 	targetNS, targets := wsHint.ResolveK8sTargets(e.backend.EnvName(), e.backend.Namespace())
+	explicitApps := splitCSVApps(appFilter)
+	if len(explicitApps) > 0 {
+		targets = make([]K8sTarget, 0, len(explicitApps))
+		for _, a := range explicitApps {
+			targets = append(targets, K8sTarget{Deployment: a})
+		}
+	}
 	var targetApps []string
 	for _, t := range targets {
 		if t.Deployment != "" {
@@ -163,7 +171,16 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint string, lastM
 		}
 	}
 
-	logs, prov, err := e.backend.BroadLogSearch(ctx, targetNS, traceID, targetApps, lastMinutes, 80)
+	var (
+		logs []LogEntry
+		prov string
+		err  error
+	)
+	if len(explicitApps) > 0 {
+		logs, prov, err = e.backend.FetchTargetedLogs(ctx, targetNS, targets, traceID, lastMinutes, 2000, false)
+	} else {
+		logs, prov, err = e.backend.BroadLogSearch(ctx, targetNS, traceID, targetApps, lastMinutes, 80)
+	}
 	traceDur := time.Since(start)
 	if err != nil {
 		st, gap := failStage("0. Trace Logs", SeverityWarn, "Failed to trace identifier in logs: "+err.Error(), traceDur,
@@ -171,6 +188,9 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint string, lastM
 		appendStage(nil, rep, st, nil, gap)
 	} else {
 		appSet := make(map[string]struct{})
+		for _, a := range explicitApps {
+			appSet[a] = struct{}{}
+		}
 		for _, l := range logs {
 			if l.App != "" {
 				appSet[l.App] = struct{}{}
@@ -182,17 +202,19 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint string, lastM
 			}
 		}
 		rep.Context.Apps = slices.Sorted(maps.Keys(appSet))
-		appendLogTimeline(rep, logs, len(logs))
+		selected := selectRelevantLogs(logs, 15)
+		appendLogTimeline(rep, selected, len(selected))
 
 		status := SeverityOK
 		var gap *Gap
 		if len(logs) == 0 {
 			status = SeverityWarn
-			gap = &Gap{
-				Probe:  "log.trace",
-				Reason: "no_logs_found",
-				Hint:   fmt.Sprintf("No logs matched %q in the last %d minutes (try widening with --last 24h or --last 7d).", traceID, lastMinutes),
+			hint := fmt.Sprintf("No logs matched %q in the last %d minutes (try widening with --last 24h or --last 7d", traceID, lastMinutes)
+			if len(explicitApps) == 0 {
+				hint += ", or pass --app <deployment1,deployment2> to search live K8s pod logs"
 			}
+			hint += ")."
+			gap = &Gap{Probe: "log.trace", Reason: "no_logs_found", Hint: hint}
 		}
 		appendStage(nil, rep, StageResult{
 			Name:       "0. Trace Logs",
@@ -202,7 +224,7 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint string, lastM
 			DurationMs: traceDur.Milliseconds(),
 			Data: map[string]any{
 				"apps":         rep.Context.Apps,
-				"sample_logs":  logs[:min(len(logs), 15)],
+				"sample_logs":  selected,
 				"matched_rows": len(logs),
 			},
 		}, nil, gap)
@@ -276,15 +298,19 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 	e.appendLoadErrorGap(rep)
 
 	targetNS, targets := ws.ResolveK8sTargets(e.backend.EnvName(), e.backend.Namespace())
-	appName := strings.TrimSpace(appFilter)
-	if appName != "" {
-		rep.Context.Apps = []string{appName}
-		targets = []K8sTarget{{Deployment: appName}}
+	explicitApps := splitCSVApps(appFilter)
+	if len(explicitApps) > 0 {
+		rep.Context.Apps = explicitApps
+		targets = make([]K8sTarget, 0, len(explicitApps))
+		for _, a := range explicitApps {
+			targets = append(targets, K8sTarget{Deployment: a})
+		}
 	} else {
 		for _, t := range targets {
 			rep.Context.Apps = append(rep.Context.Apps, t.Deployment)
 		}
 	}
+	appName := strings.Join(explicitApps, ",")
 
 	var mu sync.Mutex
 	g, gctx := errgroup.WithContext(ctx)
@@ -383,7 +409,8 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 		if gap != nil {
 			rep.Gaps = append(rep.Gaps, *gap)
 		}
-		appendLogTimeline(rep, matched, 15)
+		selected := selectRelevantLogs(matched, 15)
+		appendLogTimeline(rep, selected, len(selected))
 		e.evaluateLogRules(rep, matched)
 		return nil
 	})

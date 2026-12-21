@@ -148,17 +148,8 @@ func (c *KibanaClient) searchIndex(ctx context.Context, index, textQuery string,
 			},
 		})
 	} else {
-		terms := probe.SplitGrepTerms(qTrim)
-		esQuery := quoteESQuery(qTrim)
-		if len(terms) > 1 {
-			quoted := make([]string, len(terms))
-			for i, t := range terms {
-				quoted[i] = quoteESQuery(t)
-			}
-			esQuery = strings.Join(quoted, " OR ")
-		}
 		must = append(must, map[string]any{
-			"query_string": map[string]any{"query": esQuery},
+			"query_string": map[string]any{"query": buildESQueryString(qTrim)},
 		})
 	}
 	if len(apps) > 0 {
@@ -264,6 +255,36 @@ func (c *KibanaClient) searchIndex(ctx context.Context, index, textQuery string,
 		})
 	}
 	return out, result.Shards.Total, nil
+}
+
+var esWildcardSplitRe = regexp.MustCompile(`\.\*|\.\+`)
+
+func buildESQueryString(qTrim string) string {
+	terms := probe.SplitGrepTerms(qTrim)
+	if len(terms) == 0 {
+		return quoteESQuery(qTrim)
+	}
+	clauses := make([]string, 0, len(terms))
+	for _, t := range terms {
+		if esWildcardSplitRe.MatchString(t) {
+			var parts []string
+			for _, p := range esWildcardSplitRe.Split(t, -1) {
+				if p = strings.TrimSpace(p); p != "" {
+					parts = append(parts, quoteESQuery(p))
+				}
+			}
+			if len(parts) > 1 {
+				clauses = append(clauses, "("+strings.Join(parts, " AND ")+")")
+				continue
+			}
+			if len(parts) == 1 {
+				clauses = append(clauses, parts[0])
+				continue
+			}
+		}
+		clauses = append(clauses, quoteESQuery(t))
+	}
+	return strings.Join(clauses, " OR ")
 }
 
 func quoteESQuery(s string) string {

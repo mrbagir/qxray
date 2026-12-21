@@ -43,10 +43,10 @@ qxray version
 | qxray check \<id> --env \<env> -w \<workspace> --format ai | Run diagnostics with an explicit workspace and AI Evidence Bundle output |
 | qxray check \<id> --env \<env> -w \<workspace> --only db,redis | Run only selected stages (lookup, db, rabbit, redis, rundeck, k8s) |
 | qxray check \<id> --env \<env> -p | Include previous terminated container logs (kubectl logs -p) |
-| qxray trace \<trace_id> --env \<env> --last 24h | Trace a request/correlation/process ID across log aggregators |
+| qxray trace \<trace_id> --env \<env> --last 24h | Trace a request/correlation/process ID across log aggregators (or live K8s pods with `--app svc1,svc2`) |
 | qxray recent --last 30m --env \<env> | Scan recent errors/warnings across the active environment |
 | qxray recent --last 1h -w \<workspace> --env \<env> | Scan live Kubernetes pod logs and curated recent_queries for a workspace |
-| qxray recent --last 1h --app \<deployment> --grep \<pattern> --env \<env> | Fast log-only search with case-insensitive regex or OR alternation (a\|b) |
+| qxray recent --last 1h --app \<svc1,svc2> --grep \<pattern> --env \<env> | Fast multi-service log search with case-insensitive regex or OR alternation (a\|b) |
 | qxray query "\<SELECT ...>" --env \<env> --db \<alias> | Run an ad-hoc strictly read-only SQL query (auto-redacted, max 500 rows) |
 | qxray schema | Print workspace, preset, and incident rule YAML templates |
 | qxray workspace [list\|show\|match\|new] | List workspaces/presets, show merged `extends:` YAML, test matching, or scaffold a starter file |

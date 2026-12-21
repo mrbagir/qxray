@@ -83,3 +83,23 @@ func TestExtractAppFromIndex(t *testing.T) {
 		t.Fatalf("got %q, want payments-service", got)
 	}
 }
+
+func TestBuildESQueryString(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"plain_phrase", "Timeout while waiting", `"Timeout while waiting"`},
+		{"or_alternation", `timeout\|refused`, `"timeout" OR "refused"`},
+		{"regex_wildcard_to_and", `Inquiry.*PLN|PLN.*Timeout`, `("Inquiry" AND "PLN") OR ("PLN" AND "Timeout")`},
+		{"regex_plus_to_and", `error.+68`, `("error" AND "68")`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := buildESQueryString(tc.in); got != tc.want {
+				t.Fatalf("buildESQueryString(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}

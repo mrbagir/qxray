@@ -195,7 +195,7 @@ func runCheck(args []string) error {
 			fmt.Fprintf(os.Stderr, "note: UUID detected; running trace mode (use 'qxray trace %s --last 24h' to widen window)\n", input)
 		}
 		return runProbeCmd("trace", cf, 25*time.Second, input, report.ReportMeta{}, func(ctx context.Context, eng *probe.Engine) *probe.Report {
-			return eng.Trace(ctx, input, cf.workspace, 180)
+			return eng.Trace(ctx, input, cf.workspace, "", 180)
 		})
 	}
 	return runProbeCmd("check", cf, 20*time.Second, input, report.ReportMeta{OnlyStages: only.Names()}, func(ctx context.Context, eng *probe.Engine) *probe.Report {
@@ -208,10 +208,11 @@ func runTrace(args []string) error {
 	var cf commonFlags
 	cf.bind(fset, true, false, true)
 	last := fset.String("last", "3h", "Lookback window (e.g. 30m, 3h, 24h, 7d)")
+	app := fset.String("app", "", "Optional comma-separated app/deployment filter (checks live K8s pod logs first)")
 	_ = fset.Parse(reorderFlags(fset, args))
 
 	if fset.NArg() < 1 {
-		return fmt.Errorf("usage: qxray trace <trace_id> [--last 3h|24h|7d] [--env <env>] [-w workspace] [--format text|json|ai]")
+		return fmt.Errorf("usage: qxray trace <trace_id> [--last 3h|24h|7d] [--app svc1,svc2] [--env <env>] [-w workspace] [--format text|json|ai]")
 	}
 	tid := strings.TrimSpace(fset.Arg(0))
 	if tid == "" {
@@ -224,8 +225,9 @@ func runTrace(args []string) error {
 	if err := cf.validate(true); err != nil {
 		return err
 	}
-	return runProbeCmd("trace", cf, 25*time.Second, tid, report.ReportMeta{}, func(ctx context.Context, eng *probe.Engine) *probe.Report {
-		return eng.Trace(ctx, tid, cf.workspace, mins)
+	meta := report.ReportMeta{HasApp: strings.TrimSpace(*app) != ""}
+	return runProbeCmd("trace", cf, 25*time.Second, tid, meta, func(ctx context.Context, eng *probe.Engine) *probe.Report {
+		return eng.Trace(ctx, tid, cf.workspace, *app, mins)
 	})
 }
 
@@ -234,7 +236,7 @@ func runRecent(args []string) error {
 	var cf commonFlags
 	cf.bind(fset, true, true, true)
 	last := fset.String("last", "10m", "Lookback window (e.g. 10m, 30m, 1h, 1d)")
-	app := fset.String("app", "", "Optional app/deployment filter (uses live K8s pod logs first)")
+	app := fset.String("app", "", "Optional comma-separated app/deployment filter (uses live K8s pod logs first)")
 	grep := fset.String("grep", "", "Optional regex/OR keyword filter across logs")
 	fset.StringVar(grep, "g", "", "Shorthand for --grep")
 	tail := fset.Int("tail", 0, "Max log lines per pod for K8s logs (default: 120, or 2000 with --grep)")
@@ -790,8 +792,8 @@ func printUsage() {
 
 Usage:
   qxray check <id|ref>      [--env <env>] [-w workspace] [--only stages] [-p] [--format text|json|ai] [--env-file path]
-  qxray trace <trace_id>    [--last 3h|24h|7d] [--env <env>] [-w workspace] [--format text|json|ai] [--env-file path]
-  qxray recent              [--last 10m|1h|1d] [--grep pattern] [--tail N] [-w workspace] [--app service] [-p] [--env <env>] [--format text|json|ai] [--env-file path]
+  qxray trace <trace_id>    [--last 3h|24h|7d] [--app svc1,svc2] [--env <env>] [-w workspace] [--format text|json|ai] [--env-file path]
+  qxray recent              [--last 10m|1h|1d] [--grep pattern] [--tail N] [-w workspace] [--app svc1,svc2] [-p] [--env <env>] [--format text|json|ai] [--env-file path]
   qxray query "<SELECT>"    [--env <env>] [--db alias] [--limit 50] [--format text|json|ai] [--env-file path]
   qxray discover            [--env <env>] [--ns namespace] [--format text|json] [--env-file path]
   qxray doctor              [--env <env> | --all] [--format text|json] [--env-file path]

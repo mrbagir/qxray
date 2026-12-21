@@ -384,7 +384,7 @@ func TestEngineRecentLogRoutingAndFastPath(t *testing.T) {
 func TestEngineTraceNoLogsReturnsIncomplete(t *testing.T) {
 	reg, _ := LoadRegistry("", "")
 	fb := &fakeBackend{env: "staging", ns: "staging-ns", caps: Capabilities{Logs: true}}
-	rep := NewEngine(fb, reg).Trace(context.Background(), "trc-missing-123", "", 180)
+	rep := NewEngine(fb, reg).Trace(context.Background(), "trc-missing-123", "", "", 180)
 	if rep.Verdict.Status != "INCOMPLETE" {
 		t.Fatalf("expected INCOMPLETE when no logs found, got %+v", rep.Verdict)
 	}
@@ -665,4 +665,49 @@ func TestResolveWorkspaceWithReason(t *testing.T) {
 	if ws, reason := reg.ResolveWorkspaceWithReason("", "UNKNOWN-1", "", nil); ws != nil || reason != "" {
 		t.Fatalf("expected no match, got ws=%v reason=%q", ws, reason)
 	}
+}
+
+func TestMultiAppTraceAndRecentSelectsLatestRelevantLogs(t *testing.T) {
+	reg, _ := LoadRegistry("", "")
+
+	t.Run("trace_with_multi_app_uses_targeted_k8s_logs", func(t *testing.T) {
+		fb := &fakeBackend{
+			env:  "staging",
+			ns:   "staging",
+			caps: Capabilities{K8s: true, Logs: true},
+			logs: []LogEntry{{Timestamp: "2026-12-21T02:25:18Z", Pod: "pichu-1", Level: "ERROR", Message: "trc-123 failed"}},
+		}
+		rep := NewEngine(fb, reg).Trace(context.Background(), "trc-123", "", "pichu, pachirisu, pichu", 60)
+		if fb.targetedCalls != 1 || fb.broadCalls != 0 {
+			t.Fatalf("expected targeted K8s log fetch for trace --app, got targeted=%d broad=%d", fb.targetedCalls, fb.broadCalls)
+		}
+		if len(fb.lastTargets) != 2 || fb.lastTargets[0].Deployment != "pichu" || fb.lastTargets[1].Deployment != "pachirisu" {
+			t.Fatalf("unexpected targets: %+v", fb.lastTargets)
+		}
+		if len(rep.Timeline) != 1 {
+			t.Fatalf("expected 1 timeline entry, got %d", len(rep.Timeline))
+		}
+	})
+
+	t.Run("recent_with_multi_app_and_many_logs_picks_newest_errors", func(t *testing.T) {
+		logs := make([]LogEntry, 40)
+		for i := range logs {
+			lvl := "INFO"
+			msg := "routine line"
+			if i == 0 || i == 39 {
+				lvl = "ERROR"
+				msg = "failure at index"
+			}
+			logs[i] = LogEntry{Timestamp: "2026-12-21T02:00:00Z", Pod: "svc-1", Level: lvl, Message: msg}
+		}
+		logs[39].Message = "latest critical failure"
+		fb := &fakeBackend{env: "staging", ns: "staging", caps: Capabilities{K8s: true, Logs: true}, logs: logs}
+		rep := NewEngine(fb, reg).Recent(context.Background(), 30, "", "svc-a,svc-b", "failure|routine", 500, false)
+		if len(fb.lastTargets) != 2 || fb.lastTargets[0].Deployment != "svc-a" || fb.lastTargets[1].Deployment != "svc-b" {
+			t.Fatalf("expected 2 targets for comma-separated --app, got %+v", fb.lastTargets)
+		}
+		if len(rep.Timeline) == 0 || rep.Timeline[len(rep.Timeline)-1].Event != "latest critical failure" {
+			t.Fatalf("expected newest error preserved in timeline, got %+v", rep.Timeline)
+		}
+	})
 }

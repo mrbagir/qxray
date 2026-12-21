@@ -440,7 +440,18 @@ func normalizeClusterSignature(s string) string {
 	return clusterLongNumRe.ReplaceAllString(s, "<num>")
 }
 
-// selectRelevantLogs prioritizes ERROR/WARN lines and API error/URL lines over routine INFO lines
+// splitCSVApps splits a comma-separated --app filter into deduplicated non-empty names.
+func splitCSVApps(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// selectRelevantLogs prioritizes the most recent ERROR/WARN and API error/URL lines over routine INFO lines
 // while preserving original chronological order.
 func selectRelevantLogs(logs []LogEntry, maxCount int) []LogEntry {
 	if len(logs) <= maxCount {
@@ -450,10 +461,8 @@ func selectRelevantLogs(logs []LogEntry, maxCount int) []LogEntry {
 	picked := 0
 	hotWords := []string{"responsecode", "errorcode", "http://", "https://", "timeout", "exception", "panic"}
 
-	for i, l := range logs {
-		if picked >= maxCount {
-			break
-		}
+	for i := len(logs) - 1; i >= 0 && picked < maxCount; i-- {
+		l := logs[i]
 		lvl := strings.ToUpper(l.Level)
 		lower := strings.ToLower(l.Message)
 		hot := lvl == "ERROR" || lvl == "WARN" || slices.ContainsFunc(hotWords, func(w string) bool { return strings.Contains(lower, w) })
@@ -466,10 +475,7 @@ func selectRelevantLogs(logs []LogEntry, maxCount int) []LogEntry {
 			}
 		}
 	}
-	for i := range logs {
-		if picked >= maxCount {
-			break
-		}
+	for i := len(logs) - 1; i >= 0 && picked < maxCount; i-- {
 		if !pick[i] {
 			pick[i] = true
 			picked++
