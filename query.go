@@ -19,13 +19,13 @@ func runQuery(args []string) error {
 	fset := flag.NewFlagSet("query", flag.ExitOnError)
 	var cf commonFlags
 	cf.bind(fset, false, false, true)
-	dbAlias := fset.String("db", "default", "Database alias (e.g. default, auth, billing) or database name")
+	dbAlias := fset.String("db", "default", "Database alias from .env (e.g. default, auth, billing) or any literal database name on the server")
 	limit := fset.Int("limit", 50, "Max rows to return (1-500)")
 	_ = fset.Parse(reorderFlags(fset, args))
 
 	sqlText := strings.TrimSpace(strings.Join(fset.Args(), " "))
 	if sqlText == "" {
-		return fmt.Errorf("usage: qxray query \"<SELECT ...>\" [--env <env>] [--db <alias>] [--limit 50] [--format text|json|ai] [--env-file path]")
+		return fmt.Errorf("usage: qxray query \"<SELECT ...>\" [--env <env>] [--db alias|dbname] [--limit 50] [--format text|json|ai] [--env-file path]")
 	}
 	if err := cf.validate(true); err != nil {
 		return err

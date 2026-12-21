@@ -18,11 +18,12 @@ import (
 
 // HyperDXClient queries HyperDX (via Personal API Access Key) or direct ClickHouse HTTP API.
 type HyperDXClient struct {
-	profile      config.EnvProfile
-	http         *http.Client
-	mu           sync.Mutex
-	resolvedBase string
-	sourceID     string
+	profile       config.EnvProfile
+	http          *http.Client
+	mu            sync.Mutex
+	resolvedBase  string
+	sourceID      string
+	lastPingEmpty bool
 }
 
 func NewHyperDXClient(p config.EnvProfile) *HyperDXClient {
@@ -33,15 +34,31 @@ func (c *HyperDXClient) Configured() bool {
 	return (c.profile.HyperDXURL != "" && c.profile.HyperDXAPIKey != "") || c.profile.ClickHouseURL != ""
 }
 
+func (c *HyperDXClient) LastPingEmpty() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastPingEmpty
+}
+
 func (c *HyperDXClient) Ping(ctx context.Context) error {
 	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if c.profile.ClickHouseURL != "" {
-		_, err := c.queryClickHouse(pctx, "", "", nil, 5, 1)
+		entries, err := c.queryClickHouse(pctx, c.profile.K8SNamespace, "", nil, 60, 1, false)
+		if err == nil {
+			c.mu.Lock()
+			c.lastPingEmpty = len(entries) == 0
+			c.mu.Unlock()
+		}
 		return err
 	}
 	if c.profile.HyperDXURL != "" && c.profile.HyperDXAPIKey != "" {
-		_, err := c.queryHyperDX(pctx, c.profile.K8SNamespace, "", nil, 5, 1)
+		entries, err := c.queryHyperDX(pctx, c.profile.K8SNamespace, "", nil, 60, 1, false)
+		if err == nil {
+			c.mu.Lock()
+			c.lastPingEmpty = len(entries) == 0
+			c.mu.Unlock()
+		}
 		return err
 	}
 	return fmt.Errorf("hyperdx not configured (set HYPERDX_URL + HYPERDX_API_KEY or CLICKHOUSE_URL)")
@@ -50,12 +67,12 @@ func (c *HyperDXClient) Ping(ctx context.Context) error {
 // Query searches logs using Direct ClickHouse (if configured) or HyperDX Personal API access key.
 func (c *HyperDXClient) Query(ctx context.Context, ns, textQuery string, apps []string, minutes, limit int) ([]probe.LogEntry, string, error) {
 	if c.profile.ClickHouseURL != "" {
-		if entries, err := c.queryClickHouse(ctx, ns, textQuery, apps, minutes, limit); err == nil {
+		if entries, err := c.queryClickHouse(ctx, ns, textQuery, apps, minutes, limit, true); err == nil {
 			return entries, "hyperdx:clickhouse", nil
 		}
 	}
 	if c.profile.HyperDXURL != "" && c.profile.HyperDXAPIKey != "" {
-		entries, err := c.queryHyperDX(ctx, ns, textQuery, apps, minutes, limit)
+		entries, err := c.queryHyperDX(ctx, ns, textQuery, apps, minutes, limit, true)
 		if err != nil {
 			return nil, "", err
 		}
@@ -64,8 +81,11 @@ func (c *HyperDXClient) Query(ctx context.Context, ns, textQuery string, apps []
 	return nil, "", fmt.Errorf("hyperdx not configured")
 }
 
-func buildHyperDXWhere(ns, textQuery string, apps []string) string {
-	parts := []string{"JSONExtractString(log, 'message') <> ''"}
+func buildHyperDXWhere(ns, textQuery string, apps []string, errorsOnly bool) string {
+	var parts []string
+	if errorsOnly {
+		parts = append(parts, "JSONExtractString(log, 'message') <> ''")
+	}
 	if n := strings.TrimSpace(ns); n != "" {
 		parts = append(parts, fmt.Sprintf("namespace = '%s'", probe.EscapeSQLStr(n)))
 	}
@@ -77,14 +97,19 @@ func buildHyperDXWhere(ns, textQuery string, apps []string) string {
 		parts = append(parts, fmt.Sprintf("app IN (%s)", strings.Join(quoted, ", ")))
 	}
 	if q := strings.TrimSpace(textQuery); q == "" {
-		parts = append(parts, "(lower(JSONExtractString(log, 'level')) IN ('error', 'fatal', 'panic', 'warn') OR log ILIKE '%panic:%' OR log ILIKE '%runtime error:%')")
+		if errorsOnly {
+			parts = append(parts, "(lower(JSONExtractString(log, 'level')) IN ('error', 'fatal', 'panic', 'warn') OR log ILIKE '%panic:%' OR log ILIKE '%runtime error:%')")
+		}
 	} else if clause := probe.BuildSQLGrepClause(q); clause != "" {
 		parts = append(parts, clause)
+	}
+	if len(parts) == 0 {
+		return "1=1"
 	}
 	return strings.Join(parts, " AND ")
 }
 
-func (c *HyperDXClient) queryClickHouse(ctx context.Context, ns, textQuery string, apps []string, minutes, limit int) ([]probe.LogEntry, error) {
+func (c *HyperDXClient) queryClickHouse(ctx context.Context, ns, textQuery string, apps []string, minutes, limit int, errorsOnly bool) ([]probe.LogEntry, error) {
 	minutes, limit = cmp.Or(max(minutes, 0), 10), cmp.Or(max(limit, 0), 80)
 	table := cmp.Or(strings.TrimSpace(c.profile.HyperDXTable), "default.otel_logs")
 	sql := fmt.Sprintf(`SELECT timestamp,
@@ -99,7 +124,7 @@ WHERE timestamp >= now() - INTERVAL %d MINUTE
   AND (%s)
 ORDER BY timestamp DESC
 LIMIT %d
-FORMAT JSON`, table, minutes, buildHyperDXWhere(ns, textQuery, apps), limit)
+FORMAT JSON`, table, minutes, buildHyperDXWhere(ns, textQuery, apps, errorsOnly), limit)
 
 	headers := map[string]string{}
 	if c.profile.ClickHouseUser != "" {
@@ -226,7 +251,7 @@ func pickHyperDXSource(sources []hyperdxSource, explicitID, targetTable string) 
 	return cmp.Or(logFallback, anyFallback)
 }
 
-func (c *HyperDXClient) queryHyperDX(ctx context.Context, ns, textQuery string, apps []string, minutes, limit int) ([]probe.LogEntry, error) {
+func (c *HyperDXClient) queryHyperDX(ctx context.Context, ns, textQuery string, apps []string, minutes, limit int, errorsOnly bool) ([]probe.LogEntry, error) {
 	minutes, limit = cmp.Or(max(minutes, 0), 10), cmp.Or(max(limit, 0), 80)
 	searchURL, sourceID, err := c.resolveHyperDXEndpoint(ctx)
 	if err != nil {
@@ -239,7 +264,7 @@ func (c *HyperDXClient) queryHyperDX(ctx context.Context, ns, textQuery string, 
 		"startTime":     now.Add(-time.Duration(minutes) * time.Minute).Format(time.RFC3339),
 		"endTime":       now.Format(time.RFC3339),
 		"limit":         limit,
-		"where":         buildHyperDXWhere(ns, textQuery, apps),
+		"where":         buildHyperDXWhere(ns, textQuery, apps, errorsOnly),
 		"whereLanguage": "sql",
 	}
 	raw, status, err := doHTTPJSON(ctx, c.http, http.MethodPost, searchURL, payload, c.hyperDXHeaders(true), 8<<20)

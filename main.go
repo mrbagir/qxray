@@ -794,7 +794,7 @@ Usage:
   qxray check <id|ref>      [--env <env>] [-w workspace] [--only stages] [-p] [--format text|json|ai] [--env-file path]
   qxray trace <trace_id>    [--last 3h|24h|7d] [--app svc1,svc2] [--env <env>] [-w workspace] [--format text|json|ai] [--env-file path]
   qxray recent              [--last 10m|1h|1d] [--grep pattern] [--tail N] [-w workspace] [--app svc1,svc2] [-p] [--env <env>] [--format text|json|ai] [--env-file path]
-  qxray query "<SELECT>"    [--env <env>] [--db alias] [--limit 50] [--format text|json|ai] [--env-file path]
+  qxray query "<SELECT>"    [--env <env>] [--db alias|dbname] [--limit 50] [--format text|json|ai] [--env-file path]
   qxray discover            [--env <env>] [--ns namespace] [--format text|json] [--env-file path]
   qxray doctor              [--env <env> | --all] [--format text|json] [--env-file path]
   qxray setup               [--env <env>] [--env-file path] Interactive .env setup wizard (masked secrets, mode 0600)

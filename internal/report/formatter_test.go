@@ -176,3 +176,43 @@ func TestAdaptiveLogBudget(t *testing.T) {
 		}
 	})
 }
+
+func TestRenderTextShowsScannedPodsAndCompactsPreCompactedData(t *testing.T) {
+	rep := &probe.Report{
+		Input:         "last=7d grep=abc",
+		Env:           "staging",
+		Mode:          "recent",
+		ProvidersUsed: []string{"direct:k8s-logs"},
+		Verdict:       probe.Verdict{Status: "INCOMPLETE", Summary: "No logs matched"},
+		Stages: []probe.StageResult{{
+			Name:     "1. Recent Logs",
+			Status:   probe.SeverityWarn,
+			Provider: "direct:k8s-logs",
+			Summary:  "0 matched log(s)",
+			Data: map[string]any{
+				"scanned_pods": []probe.K8sPodInfo{
+					{Name: "api-1", Phase: "Running", Ready: true, Restarts: 1, Age: "3h12m"},
+				},
+			},
+		}},
+	}
+	txt := RenderText(rep)
+	if !strings.Contains(txt, "SCANNED PODS:") || !strings.Contains(txt, "api-1 (phase=Running ready=true restarts=1 age=3h12m)") {
+		t.Fatalf("expected SCANNED PODS block in RenderText, got:\n%s", txt)
+	}
+
+	compacted := compactStageData("6. Kubernetes & Logs", map[string]any{
+		"healthy_pods": 50,
+		"pods": []probe.K8sPodInfo{
+			{Name: "cron-done", Phase: "Succeeded", Ready: false},
+			{Name: "crash-1", Phase: "Running", Ready: false, Reason: "CrashLoopBackOff"},
+		},
+	})
+	if compacted["healthy_pods"] != 51 {
+		t.Fatalf("expected healthy_pods=51 (50 pre-counted + 1 Succeeded), got %v", compacted["healthy_pods"])
+	}
+	pods, _ := compacted["pods"].([]probe.K8sPodInfo)
+	if len(pods) != 1 || pods[0].Name != "crash-1" {
+		t.Fatalf("expected only crash-1 kept, got %+v", pods)
+	}
+}

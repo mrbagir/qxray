@@ -28,6 +28,7 @@ type fakeBackend struct {
 	rundeckCalls   int
 	queryHandler   func(dbAlias, sqlText string, args ...any) (*QueryResult, error)
 	logs           []LogEntry
+	queues         []RabbitQueueInfo
 	deploys        []K8sDeployInfo
 	pods           []K8sPodInfo
 	k8sEvents      []K8sEventInfo
@@ -81,6 +82,9 @@ func (f *fakeBackend) CheckRedis(_ context.Context, prefixes, _, _ []string) (*R
 }
 func (f *fakeBackend) CheckRabbitMQ(_ context.Context, _ []string) ([]RabbitQueueInfo, error) {
 	f.record("direct:rabbitmq")
+	if len(f.queues) > 0 {
+		return f.queues, nil
+	}
 	return []RabbitQueueInfo{{Name: "orders.retry", Consumers: 0, MessagesReady: 4}}, nil
 }
 func (f *fakeBackend) CheckRundeck(_ context.Context, _ string) ([]RundeckJobInfo, []RundeckExecInfo, error) {
@@ -710,4 +714,79 @@ func TestMultiAppTraceAndRecentSelectsLatestRelevantLogs(t *testing.T) {
 			t.Fatalf("expected newest error preserved in timeline, got %+v", rep.Timeline)
 		}
 	})
+}
+
+func TestWorkspaceQueriesSkipEmptyParamsOnTraceMiss(t *testing.T) {
+	reg, _ := LoadRegistry("", "")
+	reg.Workspaces["billing"] = WorkspaceSpec{
+		Name: "billing",
+		Queries: []YAMLQuery{{
+			ID:     "tx_by_task",
+			DB:     "billing",
+			SQL:    "SELECT id FROM tx WHERE task_id = $1 LIMIT 5",
+			Params: []string{"task_id"},
+		}},
+	}
+	fb := &fakeBackend{env: "staging", ns: "staging", caps: Capabilities{DB: true, Logs: true}}
+	rep := NewEngine(fb, reg).Trace(context.Background(), "a96e24c7-1e35-49e4-ad74-a8025b0c2ce5", "billing", "", 60)
+	if len(fb.querySQLs) != 0 {
+		t.Fatalf("expected query with empty param skipped, got executed=%v", fb.querySQLs)
+	}
+	for _, g := range rep.Gaps {
+		if g.Reason == "query_errors" {
+			t.Fatalf("expected no query_errors gap when param is empty, got %+v", g)
+		}
+	}
+}
+
+func TestUnfilteredProbesIgnoreSucceededPodsAndCompactLargeData(t *testing.T) {
+	reg, _ := LoadRegistry("", "")
+	deploys := make([]K8sDeployInfo, 40)
+	pods := make([]K8sPodInfo, 40)
+	queues := make([]RabbitQueueInfo, 40)
+	for i := range 40 {
+		deploys[i] = K8sDeployInfo{Name: "svc-" + string(rune('a'+i%26)), Desired: 1, Ready: 1}
+		pods[i] = K8sPodInfo{Name: "pod-" + string(rune('a'+i%26)), Phase: "Running", Ready: true}
+		queues[i] = RabbitQueueInfo{Name: "q-" + string(rune('a'+i%26)), Consumers: 1, MessagesReady: 0}
+	}
+	// Completed CronJob pod (phase=Succeeded, ready=false) must NOT trigger a finding.
+	pods[0] = K8sPodInfo{Name: "cron-job-1", Phase: "Succeeded", Ready: false}
+	// One real unhealthy pod + one stuck queue to verify problem items are preserved.
+	pods[1] = K8sPodInfo{Name: "api-crash", Phase: "Running", Ready: false, Reason: "CrashLoopBackOff"}
+	queues[0] = RabbitQueueInfo{Name: "orders.dlq", Consumers: 0, MessagesReady: 3}
+
+	fb := &fakeBackend{
+		env:     "staging",
+		ns:      "staging",
+		caps:    Capabilities{K8s: true, RabbitMQ: true, Logs: true},
+		deploys: deploys,
+		pods:    pods,
+		queues:  queues,
+	}
+	rep := NewEngine(fb, reg).Recent(context.Background(), 10, "", "", "", 10, false)
+	for _, f := range rep.Findings {
+		if strings.Contains(f.Message, "cron-job-1") {
+			t.Fatalf("expected Succeeded CronJob pod ignored, got finding %+v", f)
+		}
+	}
+	for _, st := range rep.Stages {
+		switch st.Name {
+		case "3. RabbitMQ Queues":
+			if st.Data["healthy_queues"] != 39 {
+				t.Fatalf("expected healthy_queues=39, got %+v", st.Data)
+			}
+			qs, _ := st.Data["queues"].([]RabbitQueueInfo)
+			if len(qs) != 1 || qs[0].Name != "orders.dlq" {
+				t.Fatalf("expected only 1 problem queue in unfiltered data, got %+v", qs)
+			}
+		case "6. Kubernetes & Logs":
+			if st.Data["healthy_pods"] != 39 || st.Data["healthy_deployments"] != 40 {
+				t.Fatalf("expected healthy_pods=39 healthy_deployments=40, got %+v", st.Data)
+			}
+			ps, _ := st.Data["pods"].([]K8sPodInfo)
+			if len(ps) != 1 || ps[0].Name != "api-crash" {
+				t.Fatalf("expected only 1 problem pod in unfiltered data, got %+v", ps)
+			}
+		}
+	}
 }

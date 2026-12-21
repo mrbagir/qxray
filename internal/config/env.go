@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"cmp"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -427,16 +428,16 @@ var reservedDBKeys = []string{"HOST", "PORT", "USER", "PASSWORD", "NAME", "SSLMO
 
 func (c *Config) collectExtraDBs(p *EnvProfile, envPrefix string, allowShared bool) {
 	all := c.mergedEnvMap()
+	keys := slices.Sorted(maps.Keys(all))
 
-	register := func(k, v, pfx string, overwrite bool) {
+	parseKey := func(k, pfx string) (alias, kind string, ok bool) {
 		if !strings.HasPrefix(k, pfx) {
-			return
+			return "", "", false
 		}
 		rest := strings.TrimPrefix(k, pfx)
 		if slices.Contains(reservedDBKeys, rest) {
-			return
+			return "", "", false
 		}
-		var alias, kind string
 		switch {
 		case strings.HasSuffix(rest, "_URL"):
 			alias, kind = strings.TrimSuffix(rest, "_URL"), "url"
@@ -445,38 +446,52 @@ func (c *Config) collectExtraDBs(p *EnvProfile, envPrefix string, allowShared bo
 		case strings.HasSuffix(rest, "_NAME"):
 			alias, kind = strings.TrimSuffix(rest, "_NAME"), "name"
 		default:
-			return
+			return "", "", false
 		}
 		alias = strings.ToLower(alias)
-		if alias == "" {
-			return
+		return alias, kind, alias != ""
+	}
+
+	// Within a scope, apply _NAME first so explicit _DSN/_URL always wins deterministically
+	// while still preserving database display name.
+	applyScope := func(pfx string, excludeEnvPrefix, overwrite bool) {
+		for _, wantKind := range []string{"name", "url"} {
+			for _, k := range keys {
+				if excludeEnvPrefix && strings.HasPrefix(k, envPrefix) {
+					continue
+				}
+				alias, kind, ok := parseKey(k, pfx)
+				if !ok || kind != wantKind {
+					continue
+				}
+				v := all[k]
+				existing, exists := p.ExtraDBs[alias]
+				if exists && !overwrite && kind == "name" {
+					continue
+				}
+				if kind == "url" {
+					if exists && !overwrite && existing.DSN != "" {
+						continue
+					}
+					dbName := cmp.Or(extractDBNameFromDSN(v), existing.Database)
+					p.ExtraDBs[alias] = DBConfig{Driver: normalizeDBDriver("", v), DSN: v, Database: dbName}
+					continue
+				}
+				cp := p.DefaultDB
+				cp.Database = v
+				if cp.DSN != "" {
+					cp.DSN = swapDSNDatabase(cp.DSN, v)
+				}
+				p.ExtraDBs[alias] = cp
+			}
 		}
-		if _, exists := p.ExtraDBs[alias]; exists && !overwrite {
-			return
-		}
-		if kind == "url" {
-			p.ExtraDBs[alias] = DBConfig{Driver: normalizeDBDriver("", v), DSN: v}
-			return
-		}
-		cp := p.DefaultDB
-		cp.Database = v
-		if cp.DSN != "" {
-			cp.DSN = swapDSNDatabase(cp.DSN, v)
-		}
-		p.ExtraDBs[alias] = cp
 	}
 
 	// Shared DB_<ALIAS>_* first, then env-scoped DB_<ENV>_<ALIAS>_* overrides.
 	if allowShared {
-		for k, v := range all {
-			if !strings.HasPrefix(k, envPrefix) {
-				register(k, v, "DB_", false)
-			}
-		}
+		applyScope("DB_", true, false)
 	}
-	for k, v := range all {
-		register(k, v, envPrefix, true)
-	}
+	applyScope(envPrefix, false, true)
 }
 
 // ResolveDB returns the resolved (driver, dsn, displayName) for a logical DB alias or literal database name.

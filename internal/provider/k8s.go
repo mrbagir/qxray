@@ -498,6 +498,14 @@ func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container str
 	matchGrep := probe.CompileGrepMatcher(grep)
 	lines := strings.Split(string(raw), "\n")
 	includeIdx := make([]bool, len(lines))
+	lineTS := make([]time.Time, len(lines))
+	for idx, rawLine := range lines {
+		if tsStr, _ := splitK8sTimestamp(strings.TrimSpace(rawLine)); tsStr != "" {
+			if parsed, pErr := time.Parse(time.RFC3339Nano, tsStr); pErr == nil {
+				lineTS[idx] = parsed
+			}
+		}
+	}
 	includeStackAfter := func(startIdx, maxLines int) {
 		for s := startIdx + 1; s < len(lines) && s <= startIdx+maxLines; s++ {
 			_, body := splitK8sTimestamp(lines[s])
@@ -505,6 +513,21 @@ func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container str
 				break
 			}
 			includeIdx[s] = true
+		}
+	}
+	const (
+		maxContextBack    = 2 * time.Second
+		maxContextFwd     = 15 * time.Second
+		postAlertQuietGap = 2 * time.Second
+	)
+	withinContextTime := func(ref, target time.Time) bool {
+		if ref.IsZero() || target.IsZero() {
+			return true
+		}
+		if d := target.Sub(ref); d < 0 {
+			return -d <= maxContextBack
+		} else {
+			return d <= maxContextFwd
 		}
 	}
 	for i, line := range lines {
@@ -516,19 +539,58 @@ func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container str
 			includeIdx[i] = true
 			continue
 		}
-		if matchGrep(line) {
-			includeIdx[i] = true
-			includeStackAfter(i, 12)
-			for j := max(0, i-5); j <= min(len(lines)-1, i+5); j++ {
-				if lvl := detectLogLevel(lines[j]); lvl == "ERROR" || lvl == "WARN" {
-					includeIdx[j] = true
-					if lvl == "ERROR" {
-						includeStackAfter(j, 8)
-					}
-					for k := max(0, j-2); k <= min(len(lines)-1, j+1); k++ {
-						includeIdx[k] = true
-					}
+		if !matchGrep(line) {
+			continue
+		}
+		includeIdx[i] = true
+		includeStackAfter(i, 12)
+		matchTrace := extractTraceID(line)
+		sameTrace := func(other string) bool {
+			if matchTrace == "" {
+				return true
+			}
+			otherTrace := extractTraceID(other)
+			return otherTrace == "" || strings.EqualFold(otherTrace, matchTrace)
+		}
+		includeErrCtx := func(j, minK, maxK int, lvl string) {
+			includeIdx[j] = true
+			if lvl == "ERROR" {
+				includeStackAfter(j, 8)
+			}
+			for k := max(minK, j-2); k <= min(maxK, j+1); k++ {
+				if withinContextTime(lineTS[i], lineTS[k]) && sameTrace(lines[k]) {
+					includeIdx[k] = true
 				}
+			}
+		}
+		if lvl := detectLogLevel(line); lvl == "ERROR" || lvl == "WARN" {
+			for k := max(0, i-2); k < i; k++ {
+				if withinContextTime(lineTS[i], lineTS[k]) && sameTrace(lines[k]) {
+					includeIdx[k] = true
+				}
+			}
+		}
+		// Backward context: only include nearby errors within the same request window (<=2s).
+		for j := i - 1; j >= max(0, i-4); j-- {
+			if !withinContextTime(lineTS[i], lineTS[j]) || !sameTrace(lines[j]) {
+				break
+			}
+			if lvl := detectLogLevel(lines[j]); lvl == "ERROR" || lvl == "WARN" {
+				includeErrCtx(j, max(0, i-4), i, lvl)
+			}
+		}
+		// Forward context: scan up to 15 lines / 15s for the matched request's response/error burst.
+		foundFwdAlert := false
+		for j := i + 1; j <= min(len(lines)-1, i+15); j++ {
+			if !withinContextTime(lineTS[i], lineTS[j]) || !sameTrace(lines[j]) {
+				break
+			}
+			if foundFwdAlert && !lineTS[j].IsZero() && !lineTS[j-1].IsZero() && lineTS[j].Sub(lineTS[j-1]) > postAlertQuietGap {
+				break
+			}
+			if lvl := detectLogLevel(lines[j]); lvl == "ERROR" || lvl == "WARN" {
+				foundFwdAlert = true
+				includeErrCtx(j, i, min(len(lines)-1, i+15), lvl)
 			}
 		}
 	}

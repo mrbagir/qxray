@@ -349,6 +349,12 @@ func (c *Chain) Doctor(ctx context.Context) []probe.DoctorCheck {
 				if route := c.K8s.ActiveRoute(); route != "" {
 					detail = "ok (" + route + ")"
 				}
+			} else if t.name == "hyperdx:logs" && c.HyperDX.LastPingEmpty() {
+				if ns := strings.TrimSpace(c.Profile.K8SNamespace); ns != "" {
+					detail = fmt.Sprintf("ok (0 logs in last 60m for ns %s)", ns)
+				} else {
+					detail = "ok (0 logs in last 60m)"
+				}
 			}
 			checks[i] = probe.DoctorCheck{
 				Tier:       t.tier,

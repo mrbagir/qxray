@@ -558,3 +558,86 @@ func TestK8sCrashReasonEventsAndEmptyEndpoints(t *testing.T) {
 		t.Fatalf("expected empty endpoint [pay-api], got %v err=%v", empty, err)
 	}
 }
+
+func TestK8sFetchPodLogsCorrelatesForwardAndRejectsStalePriorRequest(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "none"))
+	body := strings.Join([]string{
+		// Previous request 10 seconds earlier — must NOT be pulled in.
+		`2026-12-21T07:51:21.581Z {"level":"info","message":"resBody: inquiryId=OLD-3036"}`,
+		`2026-12-21T07:51:21.582Z {"level":"error","message":"Request failed with response code:89 OLD-3036"}`,
+		`2026-12-21T07:51:21.583Z time="2026-12-21T07:51:21Z" level=info msg="finished RPC" duration=125ms`,
+		// Matched request starts 10s later (index 3); real error happens 7 lines later (index 10).
+		`2026-12-21T07:51:31.706Z time="2026-12-21T07:51:31Z" level=info msg="ctx.WithValue(process_id, a96e24c7-1e35-49e4-ad74-a8025b0c2ce5)"`,
+		`2026-12-21T07:51:31.707Z level=info msg="step 2"`,
+		`2026-12-21T07:51:31.708Z level=info msg="step 3"`,
+		`2026-12-21T07:51:31.709Z level=info msg="step 4"`,
+		`2026-12-21T07:51:31.714Z {"level":"info","message":"payload externalId=NEW-0007"}`,
+		`2026-12-21T07:51:31.802Z {"level":"info","message":"resBody: inquiryId=NEW-3037 Downstream Adapter Disabled"}`,
+		`2026-12-21T07:51:31.802Z {"level":"info","message":"respUpstream: inquiry_id=NEW-3037"}`,
+		`2026-12-21T07:51:31.802Z {"level":"error","message":"Request failed with response code:89 NEW-3037"}`,
+		`2026-12-21T07:51:31.803Z time="2026-12-21T07:51:31Z" level=info msg="finished RPC" duration=96ms`,
+		// Next request with a different process_id 4s later — must NOT be pulled in.
+		`2026-12-21T07:51:35.900Z time="2026-12-21T07:51:35Z" level=info msg="ctx.WithValue(process_id, 11111111-2222-3333-4444-555555555555)"`,
+		`2026-12-21T07:51:35.950Z {"level":"error","message":"Request failed NEXT-3038"}`,
+	}, "\n")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	c := NewK8sClient(config.EnvProfile{Name: "staging", K8SServer: srv.URL, K8SToken: "tok", K8SNamespace: "staging"})
+	entries, err := c.FetchPodLogs(context.Background(), "staging", "billing-api-1", "", 600, 100, "a96e24c7-1e35-49e4-ad74-a8025b0c2ce5", false)
+	if err != nil {
+		t.Fatalf("FetchPodLogs failed: %v", err)
+	}
+	var joined []string
+	var matchedTrace string
+	for _, e := range entries {
+		joined = append(joined, e.Message)
+		if e.TraceID != "" {
+			matchedTrace = e.TraceID
+		}
+	}
+	all := strings.Join(joined, "\n")
+	if matchedTrace != "a96e24c7-1e35-49e4-ad74-a8025b0c2ce5" {
+		t.Fatalf("expected WithValue process_id extracted, got %q", matchedTrace)
+	}
+	if !strings.Contains(all, "NEW-3037") || !strings.Contains(all, "duration=96ms") {
+		t.Fatalf("expected forward request error NEW-3037 and finished RPC included, got:\n%s", all)
+	}
+	if strings.Contains(all, "OLD-3036") || strings.Contains(all, "NEXT-3038") {
+		t.Fatalf("expected stale prior (OLD-3036) and subsequent (NEXT-3038) requests excluded, got:\n%s", all)
+	}
+}
+
+func TestHyperDXDoctorReportsZeroRecentLogs(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "none"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/sources":
+			_, _ = w.Write([]byte(`{"data":[{"id":"src-1","kind":"log"}]}`))
+		case "/api/v2/search":
+			_, _ = w.Write([]byte(`{"data":[],"rows":0}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ch := NewChain(config.EnvProfile{
+		Name:          "staging",
+		K8SNamespace:  "app-staging",
+		HyperDXURL:    srv.URL,
+		HyperDXAPIKey: "pat-key",
+	})
+	checks := ch.Doctor(context.Background())
+	for _, ck := range checks {
+		if ck.Name == "hyperdx:logs" {
+			if !ck.Reachable || !strings.Contains(ck.Detail, "0 logs in last 60m for ns app-staging") {
+				t.Fatalf("unexpected hyperdx doctor check: %+v", ck)
+			}
+			return
+		}
+	}
+	t.Fatal("hyperdx:logs check not found")
+}

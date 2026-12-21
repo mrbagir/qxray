@@ -125,6 +125,18 @@ func RenderText(rep *probe.Report) string {
 			fmt.Fprintf(&b, "  - %-26s [%-4s] (%dms) %s\n", st.Name, st.Status, st.DurationMs, st.Summary)
 		}
 	}
+	for _, st := range rep.Stages {
+		if pods, ok := st.Data["scanned_pods"].([]probe.K8sPodInfo); ok && len(pods) > 0 {
+			b.WriteString("\nSCANNED PODS:\n")
+			for _, p := range pods[:min(len(pods), 6)] {
+				fmt.Fprintf(&b, "  - %s (phase=%s ready=%v restarts=%d age=%s)\n", p.Name, p.Phase, p.Ready, p.Restarts, cmp.Or(p.Age, "unknown"))
+			}
+			if len(pods) > 6 {
+				fmt.Fprintf(&b, "  ... and %d more pod(s)\n", len(pods)-6)
+			}
+			break
+		}
+	}
 	if len(rep.Timeline) > 0 {
 		b.WriteString("\nTIMELINE:\n")
 		shown := rep.Timeline[:min(len(rep.Timeline), 15)]
@@ -206,9 +218,10 @@ func RenderAIBundle(rep *probe.Report) (string, error) {
 }
 
 func compactStageData(stageName string, data map[string]any) map[string]any {
-	if queues, ok := data["queues"].([]probe.RabbitQueueInfo); ok {
+	_, hasHealthyQueues := data["healthy_queues"]
+	if queues, ok := data["queues"].([]probe.RabbitQueueInfo); ok || hasHealthyQueues {
 		var problem []probe.RabbitQueueInfo
-		healthy := 0
+		healthy, _ := data["healthy_queues"].(int)
 		for _, q := range queues {
 			if (q.Consumers == 0 && q.MessagesReady > 0) || q.MessagesUnacked > 50 {
 				problem = append(problem, q)
@@ -217,9 +230,14 @@ func compactStageData(stageName string, data map[string]any) map[string]any {
 			}
 		}
 		out := map[string]any{"healthy_queues": healthy}
+		if prevTotal, ok := data["problem_queues_total"].(int); ok && prevTotal > len(problem) {
+			out["problem_queues_total"] = prevTotal
+		}
 		if len(problem) > 0 {
 			if len(problem) > 15 {
-				out["problem_queues_total"] = len(problem)
+				if _, hasTotal := out["problem_queues_total"]; !hasTotal {
+					out["problem_queues_total"] = len(problem)
+				}
 				problem = problem[:15]
 			}
 			out["queues"] = problem
@@ -246,11 +264,13 @@ func compactStageData(stageName string, data map[string]any) map[string]any {
 
 	_, hasDeploys := data["deployments"]
 	_, hasPods := data["pods"]
-	if hasDeploys || hasPods {
+	_, hasHealthyDeploys := data["healthy_deployments"]
+	_, hasHealthyPods := data["healthy_pods"]
+	if hasDeploys || hasPods || hasHealthyDeploys || hasHealthyPods {
 		out := make(map[string]any)
-		if deploys, ok := data["deployments"].([]probe.K8sDeployInfo); ok {
+		if deploys, ok := data["deployments"].([]probe.K8sDeployInfo); ok || hasHealthyDeploys {
 			var keep []probe.K8sDeployInfo
-			healthy := 0
+			healthy, _ := data["healthy_deployments"].(int)
 			for _, d := range deploys {
 				if d.Desired == 0 || d.Ready == 0 || len(d.MissingEnvs) > 0 || len(d.EnvValues) > 0 {
 					keep = append(keep, d)
@@ -259,14 +279,21 @@ func compactStageData(stageName string, data map[string]any) map[string]any {
 				}
 			}
 			out["healthy_deployments"] = healthy
+			if prevTotal, ok := data["problem_deployments_total"].(int); ok && prevTotal > len(keep) {
+				out["problem_deployments_total"] = prevTotal
+			}
 			if len(keep) > 0 {
 				out["deployments"] = keep
 			}
 		}
-		if pods, ok := data["pods"].([]probe.K8sPodInfo); ok {
+		if pods, ok := data["pods"].([]probe.K8sPodInfo); ok || hasHealthyPods {
 			var keep []probe.K8sPodInfo
-			healthy := 0
+			healthy, _ := data["healthy_pods"].(int)
 			for _, p := range pods {
+				if p.Phase == "Succeeded" {
+					healthy++
+					continue
+				}
 				if !p.Ready || p.Phase != "Running" || p.Restarts > 0 || p.Reason != "" || p.LastTerminated != "" {
 					keep = append(keep, p)
 				} else {
@@ -274,6 +301,9 @@ func compactStageData(stageName string, data map[string]any) map[string]any {
 				}
 			}
 			out["healthy_pods"] = healthy
+			if prevTotal, ok := data["problem_pods_total"].(int); ok && prevTotal > len(keep) {
+				out["problem_pods_total"] = prevTotal
+			}
 			if len(keep) > 0 {
 				out["pods"] = keep
 			}

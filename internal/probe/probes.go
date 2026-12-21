@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -18,6 +19,13 @@ func failStage(name string, status Severity, summary string, dur time.Duration, 
 	}, &Gap{Probe: probeName, Reason: reason, Hint: hint}
 }
 
+func hasEmptyQueryParam(args []any) bool {
+	return slices.ContainsFunc(args, func(a any) bool {
+		s, ok := a.(string)
+		return ok && strings.TrimSpace(s) == ""
+	})
+}
+
 func (e *Engine) runLookupQueries(ctx context.Context, wsName string, queries []YAMLQuery, rctx *ResolvedContext) (StageResult, []Finding, []TimelineEvent, *Gap) {
 	start := time.Now()
 	results := make(map[string]any)
@@ -30,8 +38,12 @@ func (e *Engine) runLookupQueries(ctx context.Context, wsName string, queries []
 		if !matchesQueryWhen(q.When, *rctx) {
 			continue
 		}
+		args := resolveQueryParams(q.Params, *rctx)
+		if hasEmptyQueryParam(args) {
+			continue
+		}
 		executed++
-		res, err := e.backend.QueryDB(ctx, q.DB, q.SQL, resolveQueryParams(q.Params, *rctx)...)
+		res, err := e.backend.QueryDB(ctx, q.DB, q.SQL, args...)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", q.ID, err))
 			continue
@@ -102,8 +114,12 @@ func (e *Engine) runWorkspaceQueries(ctx context.Context, wsName, stageName, gap
 		if !matchesQueryWhen(q.When, rctx) {
 			continue
 		}
+		args := resolveQueryParams(q.Params, rctx)
+		if hasEmptyQueryParam(args) {
+			continue
+		}
 		executed++
-		res, err := e.backend.QueryDB(ctx, q.DB, q.SQL, resolveQueryParams(q.Params, rctx)...)
+		res, err := e.backend.QueryDB(ctx, q.DB, q.SQL, args...)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", q.ID, err))
 			continue
@@ -129,7 +145,7 @@ func (e *Engine) runWorkspaceQueries(ctx context.Context, wsName, stageName, gap
 			Name:       stageName,
 			Status:     SeverityInfo,
 			Provider:   "none",
-			Summary:    fmt.Sprintf("Skipped (%d queries did not match when condition)", len(queries)),
+			Summary:    fmt.Sprintf("Skipped (%d queries did not match when condition or lacked required params)", len(queries)),
 			DurationMs: time.Since(start).Milliseconds(),
 		}, nil, nil
 	}
@@ -165,11 +181,14 @@ func (e *Engine) runRabbitProbe(ctx context.Context, filters []string) (StageRes
 
 	const maxRabbitFindings = 10
 	var findings []Finding
+	var problemQueues []RabbitQueueInfo
+	healthyQueues := 0
 	status := SeverityOK
 	extraIssues := 0
 	for _, q := range queues {
 		if q.Consumers == 0 && q.MessagesReady > 0 {
 			status = SeverityCrit
+			problemQueues = append(problemQueues, q)
 			if len(findings) < maxRabbitFindings {
 				findings = append(findings, Finding{Severity: SeverityCrit, Category: "RABBITMQ", Message: fmt.Sprintf("Queue %s has %d ready message(s) with 0 active consumers.", q.Name, q.MessagesReady)})
 			} else {
@@ -179,22 +198,39 @@ func (e *Engine) runRabbitProbe(ctx context.Context, filters []string) (StageRes
 			if status != SeverityCrit {
 				status = SeverityWarn
 			}
+			problemQueues = append(problemQueues, q)
 			if len(findings) < maxRabbitFindings {
 				findings = append(findings, Finding{Severity: SeverityWarn, Category: "RABBITMQ", Message: fmt.Sprintf("Queue %s has %d unacknowledged messages.", q.Name, q.MessagesUnacked)})
 			} else {
 				extraIssues++
 			}
+		} else {
+			healthyQueues++
 		}
 	}
 	if extraIssues > 0 {
 		findings = append(findings, Finding{Severity: status, Category: "RABBITMQ", Message: fmt.Sprintf("...and %d more queue(s) with 0 consumers or high unacked backlog.", extraIssues)})
+	}
+	data := map[string]any{"queues": queues}
+	if len(filters) == 0 && len(queues) > 30 {
+		data = map[string]any{
+			"total_queues":   len(queues),
+			"healthy_queues": healthyQueues,
+		}
+		if len(problemQueues) > 0 {
+			if len(problemQueues) > 20 {
+				data["problem_queues_total"] = len(problemQueues)
+				problemQueues = problemQueues[:20]
+			}
+			data["queues"] = problemQueues
+		}
 	}
 	return StageResult{
 		Name:       "3. RabbitMQ Queues",
 		Status:     status,
 		Provider:   "direct:rabbitmq",
 		Summary:    fmt.Sprintf("Checked %d matching queue(s)", len(queues)),
-		Data:       map[string]any{"queues": queues},
+		Data:       data,
 		DurationMs: time.Since(start).Milliseconds(),
 	}, findings, nil
 }
@@ -342,6 +378,9 @@ func (e *Engine) runK8sHealthProbe(ctx context.Context, ns string, filters []str
 		}
 	}
 	for _, p := range pods {
+		if p.Phase == "Succeeded" {
+			continue
+		}
 		if !p.Ready || p.Phase != "Running" {
 			sev := SeverityWarn
 			if isCriticalPodReason(p.Reason) || isCriticalPodReason(p.LastTerminated) {
@@ -402,6 +441,46 @@ func (e *Engine) runK8sHealthProbe(ctx context.Context, ns string, filters []str
 	}
 
 	data := map[string]any{"deployments": deploys, "pods": pods}
+	if len(filters) == 0 && (len(deploys) > 30 || len(pods) > 30) {
+		var problemDeploys []K8sDeployInfo
+		healthyDeploys := 0
+		for _, d := range deploys {
+			if (d.Desired > 0 && d.Ready == 0) || len(d.MissingEnvs) > 0 || len(d.EnvValues) > 0 {
+				problemDeploys = append(problemDeploys, d)
+			} else {
+				healthyDeploys++
+			}
+		}
+		var problemPods []K8sPodInfo
+		healthyPods := 0
+		for _, p := range pods {
+			if p.Phase != "Succeeded" && (!p.Ready || p.Phase != "Running" || p.Restarts > 0 || p.Reason != "" || p.LastTerminated != "") {
+				problemPods = append(problemPods, p)
+			} else {
+				healthyPods++
+			}
+		}
+		data = map[string]any{
+			"total_deployments":   len(deploys),
+			"healthy_deployments": healthyDeploys,
+			"total_pods":          len(pods),
+			"healthy_pods":        healthyPods,
+		}
+		if len(problemDeploys) > 0 {
+			if len(problemDeploys) > 25 {
+				data["problem_deployments_total"] = len(problemDeploys)
+				problemDeploys = problemDeploys[:25]
+			}
+			data["deployments"] = problemDeploys
+		}
+		if len(problemPods) > 0 {
+			if len(problemPods) > 25 {
+				data["problem_pods_total"] = len(problemPods)
+				problemPods = problemPods[:25]
+			}
+			data["pods"] = problemPods
+		}
+	}
 	summary := fmt.Sprintf("%d deployment(s), %d pod(s) in namespace %s", len(deploys), len(pods), targetNS)
 	if len(snap.WarningEvents) > 0 {
 		data["warning_events"] = snap.WarningEvents

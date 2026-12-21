@@ -94,7 +94,7 @@ func TestResolveDBPostgresMySQLAndAliases(t *testing.T) {
 	}
 
 	drv3, dsn3, name3 := p.ResolveDB("audit")
-	if drv3 != "postgres" || !strings.Contains(dsn3, "10.0.0.9:5432/audit_db") || name3 != "audit" {
+	if drv3 != "postgres" || !strings.Contains(dsn3, "10.0.0.9:5432/audit_db") || name3 != "audit_db" {
 		t.Fatalf("unexpected cross-driver audit alias DB: drv=%q dsn=%q name=%q", drv3, dsn3, name3)
 	}
 }
@@ -235,4 +235,22 @@ func TestDiscoverEnvs(t *testing.T) {
 			t.Fatalf("DiscoverEnvs() = %v, want %v", got, want)
 		}
 	})
+}
+
+func TestCollectExtraDBsDeterministicDSNPrecedence(t *testing.T) {
+	cfg := &Config{Values: map[string]string{
+		"DB_STAGING_HOST":         "default-db.local",
+		"DB_STAGING_PORT":         "5432",
+		"DB_STAGING_USER":         "app",
+		"DB_STAGING_PASSWORD":     "secret",
+		"DB_STAGING_NAME":         "main_db",
+		"DB_STAGING_BILLING_NAME": "billing_db",
+		"DB_STAGING_BILLING_DSN":  "postgres://billing_user:billing_pass@billing-db.local:5432/billing_db?sslmode=disable",
+	}}
+	for range 20 {
+		drv, dsn, display := cfg.Profile("staging").ResolveDB("billing")
+		if drv != "postgres" || !strings.Contains(dsn, "billing-db.local:5432/billing_db") || display != "billing_db" {
+			t.Fatalf("non-deterministic ResolveDB: drv=%q dsn=%q display=%q", drv, dsn, display)
+		}
+	}
 }

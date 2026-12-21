@@ -25,6 +25,7 @@ var (
 	plainWarnLevelRe = regexp.MustCompile(`(?:^|[\s\[(|])(?:WARNING|WARN)(?:[\s\])|:]|$)`)
 	traceIDKVRe      = regexp.MustCompile(`(?i)(?:trace_?id|correlation_?id|request_?id|x-request-id|process_?id)["']?\s*[:=]\s*["']?([A-Za-z0-9_.-]{4,64})`)
 	nestedTraceIDRe  = regexp.MustCompile(`(?i)"trace"\s*:\s*\{\s*"id"\s*:\s*"([A-Za-z0-9_.-]{4,64})"`)
+	ctxValueTraceRe  = regexp.MustCompile(`(?i)WithValue\((?:trace_?id|correlation_?id|request_?id|process_?id)\s*,\s*([A-Za-z0-9_.-]{4,64})\)`)
 )
 
 func stripANSI(s string) string {
@@ -142,6 +143,11 @@ func extractTraceID(raw string) string {
 		}
 	}
 	if m := nestedTraceIDRe.FindStringSubmatch(raw); len(m) > 1 {
+		if val := cleanExtractedTraceID(m[1]); val != "" {
+			return val
+		}
+	}
+	if m := ctxValueTraceRe.FindStringSubmatch(raw); len(m) > 1 {
 		if val := cleanExtractedTraceID(m[1]); val != "" {
 			return val
 		}
