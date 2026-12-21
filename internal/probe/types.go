@@ -298,11 +298,13 @@ type RuleFile struct {
 }
 
 type IncidentRule struct {
-	ID            string   `yaml:"id" json:"id"`
-	Category      string   `yaml:"category" json:"category"`
-	Severity      Severity `yaml:"severity" json:"severity"`
-	MatchLogRegex string   `yaml:"match_log_regex,omitempty" json:"match_log_regex,omitempty"`
-	Message       string   `yaml:"message" json:"message"`
-	Hint          string   `yaml:"hint,omitempty" json:"hint,omitempty"`
-	compiledRe    *regexp.Regexp
+	ID              string   `yaml:"id" json:"id"`
+	Category        string   `yaml:"category" json:"category"`
+	Severity        Severity `yaml:"severity" json:"severity"`
+	MatchLogRegex   string   `yaml:"match_log_regex,omitempty" json:"match_log_regex,omitempty"`
+	ExcludeLogRegex string   `yaml:"exclude_log_regex,omitempty" json:"exclude_log_regex,omitempty"`
+	Message         string   `yaml:"message" json:"message"`
+	Hint            string   `yaml:"hint,omitempty" json:"hint,omitempty"`
+	compiledRe      *regexp.Regexp
+	compiledExclRe  *regexp.Regexp
 }

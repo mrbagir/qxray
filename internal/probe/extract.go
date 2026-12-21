@@ -451,9 +451,9 @@ func splitCSVApps(raw string) []string {
 	return out
 }
 
-// selectRelevantLogs prioritizes the most recent ERROR/WARN and API error/URL lines over routine INFO lines
-// while preserving original chronological order.
-func selectRelevantLogs(logs []LogEntry, maxCount int) []LogEntry {
+// selectRelevantLogs prioritizes the most recent incident-rule matches, ERROR/WARN, and API error/URL lines
+// over routine INFO lines while preserving original chronological order.
+func selectRelevantLogs(logs []LogEntry, maxCount int, isRuleMatch func(LogEntry) bool) []LogEntry {
 	if len(logs) <= maxCount {
 		return logs
 	}
@@ -461,7 +461,19 @@ func selectRelevantLogs(logs []LogEntry, maxCount int) []LogEntry {
 	picked := 0
 	hotWords := []string{"responsecode", "errorcode", "http://", "https://", "timeout", "exception", "panic"}
 
+	// Pass 1: prioritize logs matching incident rules so rule-triggered findings always appear in timeline.
+	if isRuleMatch != nil {
+		for i := len(logs) - 1; i >= 0 && picked < maxCount; i-- {
+			if isRuleMatch(logs[i]) {
+				pick[i] = true
+				picked++
+			}
+		}
+	}
 	for i := len(logs) - 1; i >= 0 && picked < maxCount; i-- {
+		if pick[i] {
+			continue
+		}
 		l := logs[i]
 		lvl := strings.ToUpper(l.Level)
 		lower := strings.ToLower(l.Message)

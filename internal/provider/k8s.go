@@ -535,6 +535,9 @@ func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container str
 		if line == "" {
 			continue
 		}
+		if _, body := splitK8sTimestamp(line); body == "" {
+			continue
+		}
 		if matchGrep == nil {
 			includeIdx[i] = true
 			continue
@@ -608,6 +611,9 @@ func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container str
 			continue
 		}
 		ts, body := splitK8sTimestamp(line)
+		if body == "" {
+			continue
+		}
 		redacted := redact.Text(stripANSI(body))
 		entries = append(entries, probe.LogEntry{
 			Timestamp: ts,
@@ -678,6 +684,11 @@ func matchesDeployPattern(deployName, pattern string) bool {
 func splitK8sTimestamp(line string) (string, string) {
 	if idx := strings.IndexByte(line, ' '); idx > 15 && idx < 40 && strings.Contains(line[:idx], "T") {
 		return line[:idx], strings.TrimSpace(line[idx+1:])
+	}
+	if len(line) > 15 && len(line) < 40 && strings.Contains(line, "T") {
+		if _, err := time.Parse(time.RFC3339Nano, line); err == nil {
+			return line, ""
+		}
 	}
 	return "", line
 }

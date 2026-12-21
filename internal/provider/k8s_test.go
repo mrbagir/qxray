@@ -482,6 +482,9 @@ func TestK8sFetchPodLogsPreservesMultilineStackTraceAndStripsANSI(t *testing.T) 
 	var joined []string
 	var errEntry probe.LogEntry
 	for _, e := range entries {
+		if e.Timestamp == "" || strings.HasPrefix(e.Message, "2026-12-21T") {
+			t.Fatalf("expected bare-timestamp blank line skipped, got ghost entry: %+v", e)
+		}
 		joined = append(joined, e.Message)
 		if strings.Contains(e.Message, "order-999") {
 			errEntry = e
@@ -573,6 +576,7 @@ func TestK8sFetchPodLogsCorrelatesForwardAndRejectsStalePriorRequest(t *testing.
 		`2026-12-21T07:51:31.709Z level=info msg="step 4"`,
 		`2026-12-21T07:51:31.714Z {"level":"info","message":"payload externalId=NEW-0007"}`,
 		`2026-12-21T07:51:31.802Z {"level":"info","message":"resBody: inquiryId=NEW-3037 Downstream Adapter Disabled"}`,
+		`2026-12-21T07:51:31.802Z `,
 		`2026-12-21T07:51:31.802Z {"level":"info","message":"respUpstream: inquiry_id=NEW-3037"}`,
 		`2026-12-21T07:51:31.802Z {"level":"error","message":"Request failed with response code:89 NEW-3037"}`,
 		`2026-12-21T07:51:31.803Z time="2026-12-21T07:51:31Z" level=info msg="finished RPC" duration=96ms`,
@@ -593,6 +597,9 @@ func TestK8sFetchPodLogsCorrelatesForwardAndRejectsStalePriorRequest(t *testing.
 	var joined []string
 	var matchedTrace string
 	for _, e := range entries {
+		if e.Timestamp == "" || strings.HasPrefix(e.Message, "2026-12-21T") {
+			t.Fatalf("expected bare-timestamp blank line skipped, got ghost entry: %+v", e)
+		}
 		joined = append(joined, e.Message)
 		if e.TraceID != "" {
 			matchedTrace = e.TraceID

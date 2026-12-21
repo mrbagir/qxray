@@ -790,3 +790,91 @@ func TestUnfilteredProbesIgnoreSucceededPodsAndCompactLargeData(t *testing.T) {
 		}
 	}
 }
+
+func TestDownstreamRuleExcludesSuccessCodesAndIncludesProof(t *testing.T) {
+	reg, err := LoadRegistry("", "")
+	if err != nil {
+		t.Fatalf("LoadRegistry: %v", err)
+	}
+
+	t.Run("success_code_va_00_not_flagged", func(t *testing.T) {
+		fb := &fakeBackend{
+			env:  "staging",
+			ns:   "staging",
+			caps: Capabilities{K8s: true, Logs: true},
+			logs: []LogEntry{
+				{Timestamp: "2026-12-21T03:38:06Z", Pod: "pay-api-1", Level: "INFO", Message: `{"code":200,"data":{"errorCode":"VA-00","responseCode":"00","responseMessage":"Transaction Successfully"}}`},
+				{Timestamp: "2026-12-21T03:38:06Z", Pod: "pay-api-1", Level: "INFO", Message: `{"response":"{\"response\":{\"errorCode\":\"VA-00\",\"responseCode\":\"00\"}}"}`},
+				{Timestamp: "2026-12-21T03:38:07Z", Pod: "pay-api-1", Level: "INFO", Message: `{"error_code":"OK","status":200}`},
+			},
+		}
+		rep := NewEngine(fb, reg).Recent(context.Background(), 60, "", "pay-api", "VA-00|OK", 500, false)
+		for _, f := range rep.Findings {
+			if f.Category == "DOWNSTREAM" {
+				t.Fatalf("expected success errorCode not flagged as DOWNSTREAM, got %+v", f)
+			}
+		}
+	})
+
+	t.Run("real_rejection_includes_proof_and_stays_in_timeline", func(t *testing.T) {
+		logs := make([]LogEntry, 25)
+		logs[0] = LogEntry{Timestamp: "2026-12-21T03:01:41Z", Pod: "pay-api-1", Level: "INFO", Message: `{"response":"{\"response\":{\"errorCode\":\"VA-14\",\"responseCode\":\"14\",\"responseMessage\":\"Mismatch\"}}"}`}
+		for i := 1; i < len(logs); i++ {
+			logs[i] = LogEntry{Timestamp: "2026-12-21T03:02:00Z", Pod: "pay-api-1", Level: "INFO", Message: "routine notification line"}
+		}
+		fb := &fakeBackend{env: "staging", ns: "staging", caps: Capabilities{K8s: true, Logs: true}, logs: logs}
+		rep := NewEngine(fb, reg).Recent(context.Background(), 60, "", "pay-api", "routine|VA-14", 500, false)
+		if rep.Verdict.Status != "CRITICAL" {
+			t.Fatalf("expected CRITICAL verdict, got %+v", rep.Verdict)
+		}
+		foundProof := false
+		for _, f := range rep.Findings {
+			if f.Category == "DOWNSTREAM" && strings.Contains(f.Message, "rule=downstream_rejection") && strings.Contains(f.Message, "source=pay-api-1") && strings.Contains(f.Message, "VA-14") {
+				foundProof = true
+			}
+		}
+		if !foundProof {
+			t.Fatalf("expected finding with rule/source/match proof, got %+v", rep.Findings)
+		}
+		inTimeline := slices.ContainsFunc(rep.Timeline, func(ev TimelineEvent) bool { return strings.Contains(ev.Event, "VA-14") })
+		if !inTimeline {
+			t.Fatalf("expected rule-matched log prioritized into timeline, got %+v", rep.Timeline)
+		}
+	})
+
+	t.Run("mixed_batch_success_and_error_still_flagged", func(t *testing.T) {
+		fb := &fakeBackend{
+			env:  "staging",
+			ns:   "staging",
+			caps: Capabilities{K8s: true, Logs: true},
+			logs: []LogEntry{{Timestamp: "2026-12-21T03:10:00Z", Pod: "pay-api-1", Level: "INFO", Message: `[{"errorCode":"VA-00"},{"errorCode":"VA-14"}]`}},
+		}
+		rep := NewEngine(fb, reg).Recent(context.Background(), 60, "", "pay-api", "VA-", 500, false)
+		if rep.Verdict.Status != "CRITICAL" {
+			t.Fatalf("expected CRITICAL verdict on mixed batch line, got %+v", rep.Verdict)
+		}
+	})
+}
+
+func TestGenericCheckZeroEvidenceIsIncompleteAndTailHintOnZeroGrep(t *testing.T) {
+	reg, _ := LoadRegistry("", "")
+
+	t.Run("generic_check_zero_evidence_incomplete", func(t *testing.T) {
+		fb := &fakeBackend{env: "staging", ns: "staging", caps: Capabilities{Logs: true}}
+		rep := NewEngine(fb, reg).Investigate(context.Background(), "001201004697301", "", false, nil)
+		if rep.Verdict.Status != "INCOMPLETE" {
+			t.Fatalf("expected INCOMPLETE verdict when no workspace matched and 0 evidence found, got %+v", rep.Verdict)
+		}
+	})
+
+	t.Run("small_explicit_tail_with_zero_grep_adds_hint", func(t *testing.T) {
+		fb := &fakeBackend{env: "staging", ns: "staging", caps: Capabilities{K8s: true, Logs: true}}
+		rep := NewEngine(fb, reg).Recent(context.Background(), 60, "", "pay-api", "001201004697301", 60, false)
+		hasHint := slices.ContainsFunc(rep.Gaps, func(g Gap) bool {
+			return g.Reason == "no_logs_found" && strings.Contains(g.Hint, "--tail 60 only scanned the last 60 raw lines")
+		})
+		if !hasHint {
+			t.Fatalf("expected --tail hint in no_logs_found gap, got %+v", rep.Gaps)
+		}
+	})
+}

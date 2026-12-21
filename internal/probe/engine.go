@@ -202,7 +202,7 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint, appFilter st
 			}
 		}
 		rep.Context.Apps = slices.Sorted(maps.Keys(appSet))
-		selected := selectRelevantLogs(logs, 15)
+		selected := selectRelevantLogs(logs, 15, e.matchesAnyLogRule)
 		appendLogTimeline(rep, selected, len(selected))
 
 		status := SeverityOK
@@ -274,6 +274,7 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 		wsName = ws.Name
 	}
 	grepStr := strings.TrimSpace(grep)
+	explicitTail := tailPerPod
 	if tailPerPod <= 0 {
 		if grepStr != "" {
 			tailPerPod = 2000
@@ -366,6 +367,9 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 		} else if grepStr != "" {
 			st = SeverityWarn
 			hint := fmt.Sprintf("No logs matched grep=%q in the last %dm via %s. Try widening --last (e.g. 24h or 7d), adding -p (--previous), or checking another log provider.", grepStr, lastMinutes, prov)
+			if len(targets) > 0 && explicitTail > 0 && explicitTail < 500 {
+				hint += fmt.Sprintf(" Note: --tail %d only scanned the last %d raw lines per pod before --grep; omit --tail or increase it to search deeper.", explicitTail, explicitTail)
+			}
 			if caps.K8s && len(targets) > 0 {
 				filters := make([]string, 0, len(targets))
 				for _, t := range targets {
@@ -409,7 +413,7 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 		if gap != nil {
 			rep.Gaps = append(rep.Gaps, *gap)
 		}
-		selected := selectRelevantLogs(matched, 15)
+		selected := selectRelevantLogs(matched, 15, e.matchesAnyLogRule)
 		appendLogTimeline(rep, selected, len(selected))
 		e.evaluateLogRules(rep, matched)
 		return nil
@@ -566,7 +570,7 @@ func (e *Engine) runParallelStages(ctx context.Context, rep *Report, ws *Workspa
 				if st.Data == nil {
 					st.Data = map[string]any{}
 				}
-				selected := selectRelevantLogs(logEntries, logLimit)
+				selected := selectRelevantLogs(logEntries, logLimit, e.matchesAnyLogRule)
 				st.Data["matched_logs"] = selected
 				appendLogTimeline(rep, selected, len(selected))
 				e.evaluateLogRules(rep, logEntries)
@@ -600,12 +604,55 @@ func (e *Engine) filterAlertOrRuleLogs(logs []LogEntry) []LogEntry {
 	return out
 }
 
+func (r IncidentRule) matchLog(l LogEntry) (string, bool) {
+	re := r.compiledRe
+	if re == nil {
+		if r.MatchLogRegex == "" {
+			return "", false
+		}
+		var err error
+		if re, err = regexp.Compile(r.MatchLogRegex); err != nil {
+			return "", false
+		}
+	}
+	exRe := r.compiledExclRe
+	if exRe == nil && r.ExcludeLogRegex != "" {
+		exRe, _ = regexp.Compile(r.ExcludeLogRegex)
+	}
+	for _, text := range []string{l.Message, l.Raw} {
+		if text == "" {
+			continue
+		}
+		matches := re.FindAllString(text, -1)
+		if len(matches) == 0 {
+			continue
+		}
+		if exRe != nil && exRe.MatchString(text) {
+			// Skip when the line is excluded; if a single line contains multiple matches
+			// (e.g. batch JSON with both success VA-00 and failure VA-14), keep any non-excluded match.
+			nonExcl := ""
+			for _, m := range matches {
+				if !exRe.MatchString(m) {
+					nonExcl = m
+					break
+				}
+			}
+			if nonExcl == "" || !slices.ContainsFunc(matches, func(m string) bool { return exRe.MatchString(m) }) {
+				continue
+			}
+			return nonExcl, true
+		}
+		return matches[0], true
+	}
+	return "", false
+}
+
 func (e *Engine) matchesAnyLogRule(l LogEntry) bool {
 	if e.registry == nil {
 		return false
 	}
 	for _, rule := range e.registry.Rules {
-		if rule.compiledRe != nil && (rule.compiledRe.MatchString(l.Message) || rule.compiledRe.MatchString(l.Raw)) {
+		if _, ok := rule.matchLog(l); ok {
 			return true
 		}
 	}
@@ -621,17 +668,19 @@ func (e *Engine) evaluateLogRules(rep *Report, logs []LogEntry) {
 		if rule.MatchLogRegex == "" || matched[rule.ID] {
 			continue
 		}
-		re := rule.compiledRe
-		if re == nil {
-			var err error
-			if re, err = regexp.Compile(rule.MatchLogRegex); err != nil {
-				continue
-			}
-		}
 		for _, l := range logs {
-			if re.MatchString(l.Message) || re.MatchString(l.Raw) {
+			if snippet, ok := rule.matchLog(l); ok {
 				matched[rule.ID] = true
+				if len(snippet) > 80 {
+					snippet = snippet[:80] + "..."
+				}
+				src := cmp.Or(strings.TrimSpace(l.Pod), strings.TrimSpace(l.App))
 				msg := rule.Message
+				if src != "" {
+					msg += fmt.Sprintf(" [rule=%s source=%s match=%q]", rule.ID, src, snippet)
+				} else {
+					msg += fmt.Sprintf(" [rule=%s match=%q]", rule.ID, snippet)
+				}
 				if rule.Hint != "" {
 					msg += " Hint: " + rule.Hint
 				}
@@ -640,6 +689,32 @@ func (e *Engine) evaluateLogRules(rep *Report, logs []LogEntry) {
 			}
 		}
 	}
+}
+
+func hasAnyCheckEvidence(stages []StageResult) bool {
+	for _, st := range stages {
+		if st.Data == nil {
+			continue
+		}
+		if keys, ok := st.Data["keys"].([]string); ok && len(keys) > 0 {
+			return true
+		}
+		if deploys, ok := st.Data["deployments"].([]K8sDeployInfo); ok && len(deploys) > 0 {
+			return true
+		}
+		if pods, ok := st.Data["pods"].([]K8sPodInfo); ok && len(pods) > 0 {
+			return true
+		}
+		if logs, ok := st.Data["matched_logs"].([]LogEntry); ok && len(logs) > 0 {
+			return true
+		}
+		if strings.HasPrefix(st.Name, "1. Lookup DB") || strings.HasPrefix(st.Name, "2. Workspace DB") {
+			if len(st.Data) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func finalizeReport(rep *Report, providers []string, start time.Time) {
@@ -671,6 +746,8 @@ func finalizeReport(rep *Report, providers []string, start time.Time) {
 		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: fmt.Sprintf("No logs matched this trace identifier in the last %d minutes (try --last 24h or --last 7d).", cmp.Or(rep.Context.LastWindowMinute, 180))}
 	case rep.Mode == "recent" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_logs_found" }):
 		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: fmt.Sprintf("No logs matched the grep pattern in the last %d minutes (try widening --last, adding -p, or checking scanned_pods age).", cmp.Or(rep.Context.LastWindowMinute, 10))}
+	case rep.Mode == "check" && len(rep.Timeline) == 0 && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_workspace_config" }) && !hasAnyCheckEvidence(rep.Stages):
+		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: "No workspace matched this input and 0 correlated logs or cache keys were found (use 'qxray workspace list', pass -w <workspace>, or run 'qxray recent --app <svc> --grep <id>')."}
 	default:
 		rep.Verdict = Verdict{Status: "HEALTHY", Summary: "No critical anomalies detected across executed probes."}
 	}

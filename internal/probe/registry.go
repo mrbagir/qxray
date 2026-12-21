@@ -457,6 +457,13 @@ func ParseAndValidateRules(raw []byte) (*RuleFile, error) {
 			}
 			r.compiledRe = re
 		}
+		if r.ExcludeLogRegex != "" {
+			exRe, err := regexp.Compile(r.ExcludeLogRegex)
+			if err != nil {
+				return nil, fmt.Errorf("rule %q has invalid exclude_log_regex: %w", r.ID, err)
+			}
+			r.compiledExclRe = exRe
+		}
 	}
 	return &rf, nil
 }

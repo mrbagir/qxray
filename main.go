@@ -239,7 +239,7 @@ func runRecent(args []string) error {
 	app := fset.String("app", "", "Optional comma-separated app/deployment filter (uses live K8s pod logs first)")
 	grep := fset.String("grep", "", "Optional regex/OR keyword filter across logs")
 	fset.StringVar(grep, "g", "", "Shorthand for --grep")
-	tail := fset.Int("tail", 0, "Max log lines per pod for K8s logs (default: 120, or 2000 with --grep)")
+	tail := fset.Int("tail", 0, "Raw log lines scanned per pod before --grep filtering (default: 120, or 2000 with --grep)")
 	_ = fset.Parse(reorderFlags(fset, args))
 
 	mins, err := parseDurationMinutes(*last)
