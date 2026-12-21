@@ -786,7 +786,7 @@ func parseDurationMinutes(s string) (int, error) {
 }
 
 func printUsage() {
-	fmt.Println(`qxray — AI-First Strictly Read-Only Backend Diagnostic CLI
+	fmt.Println(`qxray — Fast Backend Diagnostics for Humans & AI
 
 Usage:
   qxray check <id|ref>      [--env <env>] [-w workspace] [--only stages] [-p] [--format text|json|ai] [--env-file path]

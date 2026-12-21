@@ -1,6 +1,6 @@
 # qxray
 
-**AI-first, strictly read-only backend diagnostic CLI.**
+**Fast backend diagnostics across SQL, Redis, queues, Kubernetes, and logs — built for humans and AI agents.**
 
 `qxray` inspects your SQL databases (**PostgreSQL** & **MySQL/MariaDB**), **Redis**, **RabbitMQ**, **Kubernetes / OpenShift** pods & logs, **Grafana Loki**, **Kibana / Elasticsearch**, **HyperDX / ClickHouse**, and optional **Rundeck** schedulers in parallel — redacting secrets automatically and producing a compact JSON Evidence Bundle (`--format ai`) built for AI coding agents (Claude Code, Cursor, Gemini CLI, Codex, Antigravity) and backend engineers.
 
