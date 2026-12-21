@@ -642,3 +642,27 @@ func TestEngineK8sDeepDiagnosticsAndRedisPubSubStreams(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveWorkspaceWithReason(t *testing.T) {
+	reg, _ := LoadRegistry("", "")
+	reg.Workspaces["billing"] = WorkspaceSpec{
+		Name: "billing",
+		Match: WorkspaceMatch{
+			Prefixes:    []string{"INV-"},
+			EntityTypes: []string{"INVOICE"},
+			Apps:        []string{"billing-api"},
+		},
+	}
+	if ws, reason := reg.ResolveWorkspaceWithReason("", "INV-99", "", nil); ws == nil || ws.Name != "billing" || reason != "prefix:INV-" {
+		t.Fatalf("expected prefix match, got ws=%v reason=%q", ws, reason)
+	}
+	if ws, reason := reg.ResolveWorkspaceWithReason("", "", "INVOICE_PAY", nil); ws == nil || reason != "entity_type:INVOICE" {
+		t.Fatalf("expected entity_type match, got ws=%v reason=%q", ws, reason)
+	}
+	if ws, reason := reg.ResolveWorkspaceWithReason("", "", "", []string{"prod-billing-api"}); ws == nil || reason != "app:billing-api" {
+		t.Fatalf("expected app match, got ws=%v reason=%q", ws, reason)
+	}
+	if ws, reason := reg.ResolveWorkspaceWithReason("", "UNKNOWN-1", "", nil); ws != nil || reason != "" {
+		t.Fatalf("expected no match, got ws=%v reason=%q", ws, reason)
+	}
+}

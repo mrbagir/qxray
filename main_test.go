@@ -175,3 +175,42 @@ func TestRunQueryGuardsAndFormatting(t *testing.T) {
 		}
 	})
 }
+
+func TestWorkspaceSubcommands(t *testing.T) {
+	t.Run("invalid_name_and_conflicting_flags", func(t *testing.T) {
+		if err := runWorkspace([]string{"new", "../evil"}); err == nil {
+			t.Fatal("expected path traversal workspace name rejected")
+		}
+		if err := runWorkspace([]string{"new", "billing", "--local", "--preset"}); err == nil {
+			t.Fatal("expected --local + --preset rejected")
+		}
+		if err := runWorkspace([]string{"bogus"}); err == nil {
+			t.Fatal("expected unknown workspace subcommand rejected")
+		}
+	})
+
+	t.Run("scaffold_new_workspace_and_reject_overwrite", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		t.Setenv("USERPROFILE", tmpHome)
+
+		if err := runWorkspace([]string{"new", "billing"}); err != nil {
+			t.Fatalf("workspace new billing failed: %v", err)
+		}
+		if err := runWorkspace([]string{"new", "billing"}); err == nil {
+			t.Fatal("expected duplicate workspace new to reject overwrite")
+		}
+		if err := runWorkspace([]string{"new", "base-core", "--preset"}); err != nil {
+			t.Fatalf("workspace new --preset failed: %v", err)
+		}
+		if err := runWorkspace([]string{"list", "--format", "json"}); err != nil {
+			t.Fatalf("workspace list json failed: %v", err)
+		}
+		if err := runWorkspace([]string{"show", "billing", "--format", "yaml"}); err != nil {
+			t.Fatalf("workspace show yaml failed: %v", err)
+		}
+		if err := runWorkspace([]string{"match", "ORD-123", "--format", "json"}); err != nil {
+			t.Fatalf("workspace match json failed: %v", err)
+		}
+	})
+}

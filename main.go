@@ -58,6 +58,8 @@ func main() {
 		err = runSetup(args)
 	case "validate":
 		err = runValidate(args)
+	case "workspace", "ws":
+		err = runWorkspace(args)
 	case "stats":
 		err = runStats(args)
 	case "schema":
@@ -466,15 +468,8 @@ func runInit(args []string) error {
 		return runSetup(nil)
 	}
 	if *local {
-		sampleRaw, err := fs.ReadFile(embedfs.FS, "workspaces/sample.yaml")
-		if err != nil {
-			return err
-		}
 		target := config.LocalWorkspaceFile
-		if _, err := os.Stat(target); err == nil {
-			return fmt.Errorf("%s already exists in current directory", target)
-		}
-		if err := os.WriteFile(target, sampleRaw, 0o644); err != nil {
+		if err := scaffoldWorkspaceFile(target, "", false); err != nil {
 			return err
 		}
 		fmt.Printf("Created %s (starter template — customize lookup/queries/k8s before running 'qxray validate')\n", target)
@@ -803,6 +798,7 @@ Usage:
   qxray setup               [--env <env>] [--env-file path] Interactive .env setup wizard (masked secrets, mode 0600)
   qxray init [--local|-i]   Initialize ~/.config/qxray/ (use --local for ./.qxray.yaml, -i for interactive setup)
   qxray schema              Print declarative workspace, preset, and incident rule YAML templates
+  qxray workspace [cmd]     Inspect or scaffold workspaces/presets (list | show <name> | match <id> | new <name>)
   qxray validate [file]     Validate ./.qxray.yaml, presets/workspaces/rules, or a specific YAML file (read-only SQL enforced)
   qxray stats [--last 7d]   Show local execution metadata summary (no remote upload)
   qxray update [--check]    Check for and install the latest version from Git (--repo url, --branch name, --force)

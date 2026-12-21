@@ -318,37 +318,44 @@ func (r *Registry) DefaultPreset() *WorkspaceSpec {
 // 2) Project-local ./.qxray.yaml
 // 3) Auto-match by entity_type, input prefix, or app names from ~/.config/qxray/workspaces/
 func (r *Registry) ResolveWorkspace(hint, rawInput, entityType string, apps []string) *WorkspaceSpec {
+	ws, _ := r.ResolveWorkspaceWithReason(hint, rawInput, entityType, apps)
+	return ws
+}
+
+// ResolveWorkspaceWithReason resolves a workspace and returns why it matched
+// (e.g. "explicit", "local", "entity_type:...", "prefix:...", "app:...").
+func (r *Registry) ResolveWorkspaceWithReason(hint, rawInput, entityType string, apps []string) (*WorkspaceSpec, string) {
 	if r == nil {
-		return nil
+		return nil, ""
 	}
 	if h := strings.TrimSpace(hint); h != "" {
 		if isYAMLFile(h) {
 			if spec, err := loadWorkspaceFile(h); err == nil {
 				if merged, mErr := resolveExtends(*spec, r.Presets, r.Workspaces, nil); mErr == nil {
-					return &merged
+					return &merged, "explicit"
 				}
-				return spec
+				return spec, "explicit"
 			}
 		}
 		if w, ok := r.Workspaces[strings.ToLower(h)]; ok {
-			return &w
+			return &w, "explicit"
 		}
 		if p, ok := r.Presets[strings.ToLower(h)]; ok {
-			return &p
+			return &p, "explicit"
 		}
 		if r.ConfigDir != "" {
 			if spec, err := loadWorkspaceFile(filepath.Join(r.ConfigDir, "workspaces", filepath.Base(h)+".yaml")); err == nil {
 				if merged, mErr := resolveExtends(*spec, r.Presets, r.Workspaces, nil); mErr == nil {
-					return &merged
+					return &merged, "explicit"
 				}
-				return spec
+				return spec, "explicit"
 			}
 		}
-		return nil
+		return nil, ""
 	}
 
 	if r.LocalWorkspace != nil {
-		return r.LocalWorkspace
+		return r.LocalWorkspace, "local"
 	}
 
 	upperIn := strings.ToUpper(strings.TrimSpace(rawInput))
@@ -356,27 +363,37 @@ func (r *Registry) ResolveWorkspace(hint, rawInput, entityType string, apps []st
 
 	for _, name := range slices.Sorted(maps.Keys(r.Workspaces)) {
 		w := r.Workspaces[name]
-		if matchesWorkspace(w.Match, upperIn, upperType, apps) {
-			return &w
+		if reason := matchWorkspaceReason(w.Match, upperIn, upperType, apps); reason != "" {
+			return &w, reason
 		}
 	}
-	return nil
+	return nil, ""
 }
 
-func matchesWorkspace(m WorkspaceMatch, upperIn, upperType string, apps []string) bool {
-	if upperType != "" && slices.ContainsFunc(m.EntityTypes, func(et string) bool { return strings.Contains(upperType, strings.ToUpper(et)) }) {
-		return true
+func matchWorkspaceReason(m WorkspaceMatch, upperIn, upperType string, apps []string) string {
+	if upperType != "" {
+		for _, et := range m.EntityTypes {
+			if et != "" && strings.Contains(upperType, strings.ToUpper(et)) {
+				return "entity_type:" + et
+			}
+		}
 	}
-	if slices.ContainsFunc(m.Prefixes, func(p string) bool { return p != "" && strings.HasPrefix(upperIn, strings.ToUpper(p)) }) {
-		return true
+	if upperIn != "" {
+		for _, p := range m.Prefixes {
+			if p != "" && strings.HasPrefix(upperIn, strings.ToUpper(p)) {
+				return "prefix:" + p
+			}
+		}
 	}
 	for _, app := range apps {
 		lowerApp := strings.ToLower(app)
-		if slices.ContainsFunc(m.Apps, func(wa string) bool { return wa != "" && strings.Contains(lowerApp, strings.ToLower(wa)) }) {
-			return true
+		for _, wa := range m.Apps {
+			if wa != "" && strings.Contains(lowerApp, strings.ToLower(wa)) {
+				return "app:" + wa
+			}
 		}
 	}
-	return false
+	return ""
 }
 
 func decodeStrictYAML(raw []byte, out any) error {
