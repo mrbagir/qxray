@@ -111,7 +111,7 @@ func (c *SQLClient) ListTables(ctx context.Context, dbAlias string, limit int) (
 	if driver == "mysql" {
 		query = `SELECT CONCAT(table_schema, '.', table_name) AS tbl FROM information_schema.tables WHERE table_schema = DATABASE() ORDER BY table_name LIMIT ?`
 	}
-	res, err := c.Query(ctx, dbAlias, query, limit)
+	res, err := c.QueryWithLimit(ctx, dbAlias, query, limit, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -122,6 +122,32 @@ func (c *SQLClient) ListTables(ctx context.Context, dbAlias string, limit int) (
 		}
 	}
 	return tables, nil
+}
+
+// ListDatabases returns up to limit non-template/non-system database names on the configured server.
+func (c *SQLClient) ListDatabases(ctx context.Context, limit int) ([]string, error) {
+	if !c.Configured() {
+		return nil, fmt.Errorf("sql database not configured")
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	driver, _, _ := c.profile.ResolveDB("default")
+	query := `SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname LIMIT $1`
+	if driver == "mysql" {
+		query = `SELECT schema_name AS datname FROM information_schema.schemata WHERE schema_name NOT IN ('mysql','information_schema','performance_schema','sys') ORDER BY schema_name LIMIT ?`
+	}
+	res, err := c.QueryWithLimit(ctx, "default", query, limit, limit)
+	if err != nil {
+		return nil, err
+	}
+	dbs := make([]string, 0, res.RowCount)
+	for _, r := range res.Rows {
+		if s := firstNonEmpty(fmt.Sprint(r["datname"])); s != "" {
+			dbs = append(dbs, s)
+		}
+	}
+	return dbs, nil
 }
 
 func queryPostgres(ctx context.Context, dsn, displayName, sqlText string, maxRows int, args ...any) (*probe.QueryResult, error) {

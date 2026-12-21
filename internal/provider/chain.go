@@ -18,7 +18,9 @@ import (
 type DiscoveryResult struct {
 	Env            string   `json:"env"`
 	Namespace      string   `json:"namespace,omitempty"`
+	Filter         string   `json:"filter,omitempty"`
 	DBDriver       string   `json:"db_driver,omitempty"`
+	Databases      []string `json:"databases,omitempty"`
 	DBTables       []string `json:"db_tables,omitempty"`
 	K8sDeployments []string `json:"k8s_deployments,omitempty"`
 	RabbitQueues   []string `json:"rabbitmq_queues,omitempty"`
@@ -371,12 +373,34 @@ func (c *Chain) Doctor(ctx context.Context) []probe.DoctorCheck {
 	return checks
 }
 
-// Discover gathers read-only schema/topology hints (DB tables, K8s deployments, RabbitMQ queues)
-// so humans and AI agents can bootstrap ./.qxray.yaml quickly.
-func (c *Chain) Discover(ctx context.Context, ns string) DiscoveryResult {
+// Discover gathers read-only schema/topology hints (databases, DB tables, K8s deployments, RabbitMQ queues)
+// so humans and AI agents can bootstrap ./.qxray.yaml quickly. Optional filter supports regex or OR alternation (a|b).
+func (c *Chain) Discover(ctx context.Context, ns, filter string) DiscoveryResult {
+	filterTrim := strings.TrimSpace(filter)
+	matchFilter := probe.CompileGrepMatcher(filterTrim)
+	filterSlice := func(items []string, limit int) []string {
+		if matchFilter == nil {
+			if limit > 0 && len(items) > limit {
+				return items[:limit]
+			}
+			return items
+		}
+		var out []string
+		for _, item := range items {
+			if matchFilter(item) {
+				out = append(out, item)
+				if limit > 0 && len(out) >= limit {
+					break
+				}
+			}
+		}
+		return out
+	}
+
 	res := DiscoveryResult{
 		Env:       c.Profile.Name,
 		Namespace: c.K8s.resolveNS(ns),
+		Filter:    filterTrim,
 	}
 	var mu sync.Mutex
 	g, gctx := errgroup.WithContext(ctx)
@@ -384,14 +408,27 @@ func (c *Chain) Discover(ctx context.Context, ns string) DiscoveryResult {
 	if c.SQL.Configured() {
 		drv, _, _ := c.Profile.ResolveDB("default")
 		res.DBDriver = drv
+		tableFetchLimit := 80
+		if matchFilter != nil {
+			tableFetchLimit = 300
+		}
 		g.Go(func() error {
-			tables, err := c.SQL.ListTables(gctx, "default", 80)
+			tables, err := c.SQL.ListTables(gctx, "default", tableFetchLimit)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
 				res.Errors = append(res.Errors, "db: "+err.Error())
 			} else {
-				res.DBTables = tables
+				res.DBTables = filterSlice(tables, 80)
+			}
+			return nil
+		})
+		g.Go(func() error {
+			dbs, err := c.SQL.ListDatabases(gctx, 200)
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				res.Databases = filterSlice(dbs, 80)
 			}
 			return nil
 		})
@@ -404,10 +441,12 @@ func (c *Chain) Discover(ctx context.Context, ns string) DiscoveryResult {
 			if err != nil {
 				res.Errors = append(res.Errors, "k8s: "+err.Error())
 			} else {
+				names := make([]string, 0, len(deploys))
 				for _, d := range deploys {
-					res.K8sDeployments = append(res.K8sDeployments, d.Name)
+					names = append(names, d.Name)
 				}
-				slices.Sort(res.K8sDeployments)
+				slices.Sort(names)
+				res.K8sDeployments = filterSlice(names, 0)
 			}
 			return nil
 		})
@@ -420,10 +459,12 @@ func (c *Chain) Discover(ctx context.Context, ns string) DiscoveryResult {
 			if err != nil {
 				res.Errors = append(res.Errors, "rabbitmq: "+err.Error())
 			} else {
-				for _, q := range qs[:min(len(qs), 50)] {
-					res.RabbitQueues = append(res.RabbitQueues, q.Name)
+				names := make([]string, 0, len(qs))
+				for _, q := range qs {
+					names = append(names, q.Name)
 				}
-				slices.Sort(res.RabbitQueues)
+				slices.Sort(names)
+				res.RabbitQueues = filterSlice(names, 50)
 			}
 			return nil
 		})

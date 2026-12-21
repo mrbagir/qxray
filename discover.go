@@ -17,6 +17,7 @@ func runDiscover(args []string) error {
 	var cf commonFlags
 	cf.bind(fset, false, false, false)
 	ns := fset.String("ns", "", "Optional Kubernetes namespace override")
+	filter := fset.String("filter", "", "Optional regex/OR filter across databases, tables, deployments, and queues")
 	_ = fset.Parse(reorderFlags(fset, args))
 	if err := cf.validate(false); err != nil {
 		return err
@@ -31,7 +32,7 @@ func runDiscover(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	res := chain.Discover(ctx, *ns)
+	res := chain.Discover(ctx, *ns, *filter)
 	if cf.format == "json" {
 		out, err := report.FormatJSON(res, true)
 		if err != nil {
@@ -41,7 +42,17 @@ func runDiscover(args []string) error {
 		return nil
 	}
 
-	fmt.Printf("qxray discover | env=%s | namespace=%s\n", res.Env, res.Namespace)
+	fmt.Printf("qxray discover | env=%s | namespace=%s", res.Env, res.Namespace)
+	if res.Filter != "" {
+		fmt.Printf(" | filter=%s", res.Filter)
+	}
+	fmt.Println()
+	if len(res.Databases) > 0 {
+		fmt.Printf("\n[DATABASES (%s, %d)]\n", res.DBDriver, len(res.Databases))
+		for _, db := range res.Databases {
+			fmt.Printf("  - %s\n", db)
+		}
+	}
 	if len(res.DBTables) > 0 {
 		fmt.Printf("\n[DB TABLES (%s, %d)]\n", res.DBDriver, len(res.DBTables))
 		for _, t := range res.DBTables {
@@ -63,8 +74,12 @@ func runDiscover(args []string) error {
 	if len(res.Errors) > 0 {
 		fmt.Printf("\n[ERRORS]\n  - %s\n", strings.Join(res.Errors, "\n  - "))
 	}
-	if len(res.DBTables) == 0 && len(res.K8sDeployments) == 0 && len(res.RabbitQueues) == 0 && len(res.Errors) == 0 {
-		fmt.Println("\nNo configured providers to discover. Run 'qxray setup' or 'qxray doctor'.")
+	if len(res.Databases) == 0 && len(res.DBTables) == 0 && len(res.K8sDeployments) == 0 && len(res.RabbitQueues) == 0 && len(res.Errors) == 0 {
+		if res.Filter != "" {
+			fmt.Printf("\nNo resources matched filter %q.\n", res.Filter)
+		} else {
+			fmt.Println("\nNo configured providers to discover. Run 'qxray setup' or 'qxray doctor'.")
+		}
 	}
 	return nil
 }

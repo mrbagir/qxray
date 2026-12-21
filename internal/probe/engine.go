@@ -207,14 +207,35 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint, appFilter st
 
 		status := SeverityOK
 		var gap *Gap
+		stageData := map[string]any{
+			"apps":         rep.Context.Apps,
+			"sample_logs":  selected,
+			"matched_rows": len(logs),
+		}
 		if len(logs) == 0 {
 			status = SeverityWarn
-			hint := fmt.Sprintf("No logs matched %q in the last %d minutes (try widening with --last 24h or --last 7d", traceID, lastMinutes)
-			if len(explicitApps) == 0 {
-				hint += ", or pass --app <deployment1,deployment2> to search live K8s pod logs"
+			if len(explicitApps) > 0 && caps.K8s {
+				pods, noPods := e.inspectTargetPods(ctx, targetNS, targets)
+				if noPods {
+					gap = e.noMatchingPodsGap("log.trace", targetNS, explicitApps)
+				} else {
+					hint := fmt.Sprintf("No logs matched %q in the last %d minutes (%s).", traceID, lastMinutes, widenWindowAdvice(lastMinutes))
+					if len(pods) > 0 {
+						stageData["scanned_pods"] = pods[:min(len(pods), 10)]
+						if podsStartedWithinWindow(pods, lastMinutes) {
+							hint += " Note: one or more scanned pods started within the lookback window (possible restart/deploy); older container logs may be gone."
+						}
+					}
+					gap = &Gap{Probe: "log.trace", Reason: "no_logs_found", Hint: hint}
+				}
+			} else {
+				hint := fmt.Sprintf("No logs matched %q in the last %d minutes (%s", traceID, lastMinutes, widenWindowAdvice(lastMinutes))
+				if len(explicitApps) == 0 {
+					hint += ", or pass --app <deployment1,deployment2> to search live K8s pod logs"
+				}
+				hint += ")."
+				gap = &Gap{Probe: "log.trace", Reason: "no_logs_found", Hint: hint}
 			}
-			hint += ")."
-			gap = &Gap{Probe: "log.trace", Reason: "no_logs_found", Hint: hint}
 		}
 		appendStage(nil, rep, StageResult{
 			Name:       "0. Trace Logs",
@@ -222,11 +243,7 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint, appFilter st
 			Provider:   prov,
 			Summary:    fmt.Sprintf("%d log entries across %d app(s); extracted id=%q", len(logs), len(rep.Context.Apps), rep.Context.ID),
 			DurationMs: traceDur.Milliseconds(),
-			Data: map[string]any{
-				"apps":         rep.Context.Apps,
-				"sample_logs":  selected,
-				"matched_rows": len(logs),
-			},
+			Data:       stageData,
 		}, nil, gap)
 		e.evaluateLogRules(rep, logs)
 	}
@@ -327,7 +344,11 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 		if len(targets) > 0 {
 			logs, prov, err = e.backend.FetchTargetedLogs(gctx, targetNS, targets, grepStr, lastMinutes, tailPerPod, previous)
 		} else {
-			logs, prov, err = e.backend.BroadLogSearch(gctx, targetNS, grepStr, nil, lastMinutes, 100)
+			broadLimit := 100
+			if explicitTail > 0 {
+				broadLimit = min(explicitTail, 200)
+			}
+			logs, prov, err = e.backend.BroadLogSearch(gctx, targetNS, grepStr, nil, lastMinutes, broadLimit)
 		}
 
 		if err != nil {
@@ -366,31 +387,32 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 			}
 		} else if grepStr != "" {
 			st = SeverityWarn
-			hint := fmt.Sprintf("No logs matched grep=%q in the last %dm via %s. Try widening --last (e.g. 24h or 7d), adding -p (--previous), or checking another log provider.", grepStr, lastMinutes, prov)
-			if len(targets) > 0 && explicitTail > 0 && explicitTail < 500 {
-				hint += fmt.Sprintf(" Note: --tail %d only scanned the last %d raw lines per pod before --grep; omit --tail or increase it to search deeper.", explicitTail, explicitTail)
-			}
 			if caps.K8s && len(targets) > 0 {
-				filters := make([]string, 0, len(targets))
-				for _, t := range targets {
-					if t.Deployment != "" {
-						filters = append(filters, t.Deployment)
+				pods, noPods := e.inspectTargetPods(gctx, targetNS, targets)
+				if noPods {
+					gap = e.noMatchingPodsGap("recent.logs", targetNS, targetDeploymentNames(targets))
+				} else {
+					hint := fmt.Sprintf("No logs matched grep=%q in the last %dm via %s (%s, add -p/--previous, or check another log provider).", grepStr, lastMinutes, prov, widenWindowAdvice(lastMinutes))
+					if explicitTail > 0 && explicitTail < 500 {
+						hint += fmt.Sprintf(" Note: --tail %d only scanned the last %d raw lines per pod before --grep; omit --tail or increase it to search deeper.", explicitTail, explicitTail)
 					}
-				}
-				if snap, pErr := e.backend.CheckK8s(gctx, targetNS, filters, nil); pErr == nil && snap != nil && len(snap.Pods) > 0 {
-					pods := snap.Pods
-					stageData["scanned_pods"] = pods[:min(len(pods), 10)]
-					cutoff := time.Now().Add(-time.Duration(lastMinutes) * time.Minute)
-					recentRestart := slices.ContainsFunc(pods, func(p K8sPodInfo) bool {
-						t, tErr := time.Parse(time.RFC3339, p.StartedAt)
-						return tErr == nil && t.After(cutoff)
-					})
-					if recentRestart {
-						hint += " Note: one or more scanned pods started within the lookback window (possible restart/deploy); older container logs may be gone."
+					if len(pods) > 0 {
+						stageData["scanned_pods"] = pods[:min(len(pods), 10)]
+						if podsStartedWithinWindow(pods, lastMinutes) {
+							hint += " Note: one or more scanned pods started within the lookback window (possible restart/deploy); older container logs may be gone."
+						}
 					}
+					gap = &Gap{Probe: "recent.logs", Reason: "no_logs_found", Hint: hint}
 				}
+			} else {
+				hint := fmt.Sprintf("No logs matched grep=%q in the last %dm via %s (%s, add -p/--previous, or check another log provider).", grepStr, lastMinutes, prov, widenWindowAdvice(lastMinutes))
+				gap = &Gap{Probe: "recent.logs", Reason: "no_logs_found", Hint: hint}
 			}
-			gap = &Gap{Probe: "recent.logs", Reason: "no_logs_found", Hint: hint}
+		} else if len(logs) == 0 && caps.K8s && len(explicitApps) > 0 {
+			if _, noPods := e.inspectTargetPods(gctx, targetNS, targets); noPods {
+				st = SeverityWarn
+				gap = e.noMatchingPodsGap("recent.logs", targetNS, explicitApps)
+			}
 		} else if appName != "" && len(logs) > 0 {
 			stageData["recent_sample"] = logs[max(0, len(logs)-5):]
 		}
@@ -742,10 +764,16 @@ func finalizeReport(rep *Report, providers []string, start time.Time) {
 		rep.Verdict = Verdict{Status: "WARNING", Summary: fmt.Sprintf("%d warning(s): %s", warnCount, warnMsg)}
 	case len(rep.ProvidersUsed) == 0 && (len(rep.Gaps) > 0 || len(rep.Stages) == 0):
 		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: "No infrastructure providers were reachable; check 'gaps' and run 'qxray doctor'."}
+	case rep.Mode == "trace" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_matching_pods" }) && rep.Context.ID == "":
+		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: "No running pods matched the requested --app filter in this namespace (run 'qxray discover' to check actual deployment names)."}
 	case rep.Mode == "trace" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_logs_found" }) && rep.Context.ID == "":
-		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: fmt.Sprintf("No logs matched this trace identifier in the last %d minutes (try --last 24h or --last 7d).", cmp.Or(rep.Context.LastWindowMinute, 180))}
+		mins := cmp.Or(rep.Context.LastWindowMinute, 180)
+		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: fmt.Sprintf("No logs matched this trace identifier in the last %d minutes (%s).", mins, widenWindowAdvice(mins))}
+	case rep.Mode == "recent" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_matching_pods" }):
+		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: "No running pods matched the requested --app filter in this namespace (run 'qxray discover' to check actual deployment names)."}
 	case rep.Mode == "recent" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_logs_found" }):
-		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: fmt.Sprintf("No logs matched the grep pattern in the last %d minutes (try widening --last, adding -p, or checking scanned_pods age).", cmp.Or(rep.Context.LastWindowMinute, 10))}
+		mins := cmp.Or(rep.Context.LastWindowMinute, 10)
+		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: fmt.Sprintf("No logs matched the grep pattern in the last %d minutes (%s, add -p, or check scanned_pods age).", mins, widenWindowAdvice(mins))}
 	case rep.Mode == "check" && len(rep.Timeline) == 0 && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_workspace_config" }) && !hasAnyCheckEvidence(rep.Stages):
 		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: "No workspace matched this input and 0 correlated logs or cache keys were found (use 'qxray workspace list', pass -w <workspace>, or run 'qxray recent --app <svc> --grep <id>')."}
 	default:
@@ -797,4 +825,61 @@ func (e *Engine) appendLoadErrorGap(rep *Report) {
 
 func sortStages(stages []StageResult) {
 	slices.SortFunc(stages, func(a, b StageResult) int { return cmp.Compare(a.Name, b.Name) })
+}
+
+func targetDeploymentNames(targets []K8sTarget) []string {
+	filters := make([]string, 0, len(targets))
+	for _, t := range targets {
+		if t.Deployment != "" {
+			filters = append(filters, t.Deployment)
+		}
+	}
+	return filters
+}
+
+func (e *Engine) inspectTargetPods(ctx context.Context, targetNS string, targets []K8sTarget) (pods []K8sPodInfo, noMatchingPods bool) {
+	filters := targetDeploymentNames(targets)
+	if len(filters) == 0 {
+		return nil, false
+	}
+	snap, err := e.backend.CheckK8s(ctx, targetNS, filters, nil)
+	if err != nil || snap == nil {
+		return nil, false
+	}
+	if len(snap.Pods) == 0 {
+		return nil, true
+	}
+	return snap.Pods, false
+}
+
+func (e *Engine) noMatchingPodsGap(probeName, targetNS string, apps []string) *Gap {
+	ns := cmp.Or(strings.TrimSpace(targetNS), e.backend.Namespace(), "default")
+	filterHint := ""
+	if len(apps) > 0 {
+		filterHint = fmt.Sprintf(" --filter %s", apps[0])
+	}
+	return &Gap{
+		Probe:  probeName,
+		Reason: "no_matching_pods",
+		Hint:   fmt.Sprintf("No pods matched app filter [%s] in namespace %s (0 pods scanned). Run 'qxray discover --env %s%s' to check actual deployment names.", strings.Join(apps, ","), ns, e.backend.EnvName(), filterHint),
+	}
+}
+
+func podsStartedWithinWindow(pods []K8sPodInfo, lastMinutes int) bool {
+	cutoff := time.Now().Add(-time.Duration(lastMinutes) * time.Minute)
+	return slices.ContainsFunc(pods, func(p K8sPodInfo) bool {
+		t, err := time.Parse(time.RFC3339, p.StartedAt)
+		return err == nil && t.After(cutoff)
+	})
+}
+
+func widenWindowAdvice(lastMinutes int) string {
+	switch {
+	case lastMinutes < 24*60:
+		return "try widening with --last 24h or --last 7d"
+	case lastMinutes < 7*24*60:
+		return "try widening with --last 7d"
+	default:
+		return "already searched >=7d; verify --env or run 'qxray doctor'"
+	}
 }

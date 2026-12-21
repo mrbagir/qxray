@@ -648,3 +648,41 @@ func TestHyperDXDoctorReportsZeroRecentLogs(t *testing.T) {
 	}
 	t.Fatal("hyperdx:logs check not found")
 }
+
+func TestChainDiscoverFiltersDeploymentsAndQueues(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "none"))
+	k8sSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"items":[
+			{"metadata":{"name":"auth-api"},"spec":{"replicas":1},"status":{"readyReplicas":1}},
+			{"metadata":{"name":"billing-gateway"},"spec":{"replicas":1},"status":{"readyReplicas":1}},
+			{"metadata":{"name":"payments-worker"},"spec":{"replicas":1},"status":{"readyReplicas":1}}
+		]}`))
+	}))
+	defer k8sSrv.Close()
+
+	rmqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[
+			{"name":"auth.events","consumers":1,"messages_ready":0},
+			{"name":"billing.retry","consumers":1,"messages_ready":0},
+			{"name":"payments.dlq","consumers":0,"messages_ready":2}
+		]`))
+	}))
+	defer rmqSrv.Close()
+
+	ch := NewChain(config.EnvProfile{
+		Name:          "staging",
+		K8SServer:     k8sSrv.URL,
+		K8SToken:      "tok",
+		K8SNamespace:  "staging",
+		RabbitMgmtURL: rmqSrv.URL,
+		RabbitUser:    "u",
+		RabbitPass:    "p",
+	})
+	res := ch.Discover(context.Background(), "staging", "billing|payments")
+	if !slices.Equal(res.K8sDeployments, []string{"billing-gateway", "payments-worker"}) {
+		t.Fatalf("unexpected filtered deployments: %v", res.K8sDeployments)
+	}
+	if !slices.Equal(res.RabbitQueues, []string{"billing.retry", "payments.dlq"}) {
+		t.Fatalf("unexpected filtered queues: %v", res.RabbitQueues)
+	}
+}

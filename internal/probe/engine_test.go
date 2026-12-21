@@ -23,6 +23,8 @@ type fakeBackend struct {
 	lastTailPerPod int
 	lastPrevious   bool
 	lastBroadQuery string
+	lastBroadLimit int
+	noPods         bool
 	querySQLs      []string
 	redisPatterns  []string
 	rundeckCalls   int
@@ -96,6 +98,9 @@ func (f *fakeBackend) CheckRundeck(_ context.Context, _ string) ([]RundeckJobInf
 }
 func (f *fakeBackend) CheckK8s(_ context.Context, _ string, _ []string, _ map[string][]string) (*K8sSnapshot, error) {
 	f.record("direct:k8s")
+	if f.noPods {
+		return &K8sSnapshot{}, nil
+	}
 	if len(f.deploys) > 0 || len(f.pods) > 0 || len(f.k8sEvents) > 0 || len(f.emptyEndpoints) > 0 {
 		return &K8sSnapshot{
 			Deployments:    f.deploys,
@@ -120,10 +125,11 @@ func (f *fakeBackend) FetchTargetedLogs(_ context.Context, _ string, targets []K
 	f.record("direct:k8s-logs")
 	return f.logs, "direct:k8s-logs", nil
 }
-func (f *fakeBackend) BroadLogSearch(_ context.Context, _, textQuery string, _ []string, _, _ int) ([]LogEntry, string, error) {
+func (f *fakeBackend) BroadLogSearch(_ context.Context, _, textQuery string, _ []string, _, limit int) ([]LogEntry, string, error) {
 	f.mu.Lock()
 	f.broadCalls++
 	f.lastBroadQuery = textQuery
+	f.lastBroadLimit = limit
 	f.mu.Unlock()
 	f.record("loki:logs")
 	return f.logs, "loki:logs", nil
@@ -875,6 +881,58 @@ func TestGenericCheckZeroEvidenceIsIncompleteAndTailHintOnZeroGrep(t *testing.T)
 		})
 		if !hasHint {
 			t.Fatalf("expected --tail hint in no_logs_found gap, got %+v", rep.Gaps)
+		}
+	})
+}
+
+func TestNoMatchingPodsGapAndDynamicWindowHintsAndBroadTail(t *testing.T) {
+	reg, _ := LoadRegistry("", "")
+
+	t.Run("recent_grep_missing_app_reports_no_matching_pods", func(t *testing.T) {
+		fb := &fakeBackend{env: "staging", ns: "app-staging", caps: Capabilities{K8s: true, Logs: true}, noPods: true}
+		rep := NewEngine(fb, reg).Recent(context.Background(), 60, "", "nonexistent-svc", "err", 0, false)
+		if rep.Verdict.Status != "INCOMPLETE" {
+			t.Fatalf("expected INCOMPLETE verdict, got %+v", rep.Verdict)
+		}
+		if !slices.ContainsFunc(rep.Gaps, func(g Gap) bool {
+			return g.Reason == "no_matching_pods" && strings.Contains(g.Hint, "nonexistent-svc") && strings.Contains(g.Hint, "app-staging")
+		}) {
+			t.Fatalf("expected no_matching_pods gap with app and namespace, got %+v", rep.Gaps)
+		}
+	})
+
+	t.Run("recent_without_grep_missing_app_reports_no_matching_pods", func(t *testing.T) {
+		fb := &fakeBackend{env: "staging", ns: "app-staging", caps: Capabilities{K8s: true, Logs: true}, noPods: true}
+		rep := NewEngine(fb, reg).Recent(context.Background(), 10, "", "nonexistent-svc", "", 0, false)
+		if rep.Verdict.Status != "INCOMPLETE" || !slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_matching_pods" }) {
+			t.Fatalf("expected INCOMPLETE + no_matching_pods, got verdict=%+v gaps=%+v", rep.Verdict, rep.Gaps)
+		}
+	})
+
+	t.Run("trace_missing_app_reports_no_matching_pods", func(t *testing.T) {
+		fb := &fakeBackend{env: "staging", ns: "app-staging", caps: Capabilities{K8s: true, Logs: true}, noPods: true}
+		rep := NewEngine(fb, reg).Trace(context.Background(), "trc-404", "", "nonexistent-svc", 1440)
+		if rep.Verdict.Status != "INCOMPLETE" || !slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_matching_pods" }) {
+			t.Fatalf("expected INCOMPLETE + no_matching_pods on trace, got verdict=%+v gaps=%+v", rep.Verdict, rep.Gaps)
+		}
+	})
+
+	t.Run("trace_30d_does_not_suggest_narrower_window", func(t *testing.T) {
+		fb := &fakeBackend{env: "prod", ns: "prod", caps: Capabilities{Logs: true}}
+		rep := NewEngine(fb, reg).Trace(context.Background(), "trc-old", "", "", 30*24*60)
+		if strings.Contains(rep.Verdict.Summary, "--last 24h") || strings.Contains(rep.Verdict.Summary, "--last 7d") {
+			t.Fatalf("expected 30d verdict not to suggest narrower 24h/7d window, got %q", rep.Verdict.Summary)
+		}
+		if !strings.Contains(rep.Verdict.Summary, "already searched >=7d") {
+			t.Fatalf("expected >=7d advice in verdict, got %q", rep.Verdict.Summary)
+		}
+	})
+
+	t.Run("recent_broad_search_honors_explicit_tail", func(t *testing.T) {
+		fb := &fakeBackend{env: "prod", ns: "prod", caps: Capabilities{Logs: true}}
+		_ = NewEngine(fb, reg).Recent(context.Background(), 60, "", "", "timeout", 5, false)
+		if fb.lastBroadLimit != 5 {
+			t.Fatalf("expected BroadLogSearch limit=5 for --tail 5, got %d", fb.lastBroadLimit)
 		}
 	})
 }

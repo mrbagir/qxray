@@ -38,7 +38,7 @@ qxray version
 | qxray setup --env \<env> | Interactive .env setup wizard (auto-detects kubeconfig, masked secrets, mode 0600) |
 | qxray init | Initialize ~/.config/qxray/ (presets/, workspaces/, rules/, history/, .env.example) |
 | qxray init --local | Create a starter ./.qxray.yaml workspace in the current Git repository |
-| qxray discover --env \<env> --format json | Read-only discovery of DB tables, K8s deployments, and RabbitMQ queues |
+| qxray discover --env \<env> [--filter \<pat>] --format json | Read-only discovery of databases, DB tables, K8s deployments, and RabbitMQ queues |
 | qxray check \<id> --env \<env> | Run multi-stage diagnostics for an entity ID or reference |
 | qxray check \<id> --env \<env> -w \<workspace> --format ai | Run diagnostics with an explicit workspace and AI Evidence Bundle output |
 | qxray check \<id> --env \<env> -w \<workspace> --only db,redis | Run only selected stages (lookup, db, rabbit, redis, rundeck, k8s) |
