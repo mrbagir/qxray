@@ -53,8 +53,12 @@ var (
 	}
 	autoFixGuidanceSteps = []string{
 		"YAML validation or query errors were detected in gaps. For personal files under ~/.config/qxray/workspaces/ or ~/.config/qxray/presets/, automatically fix them now: run 'qxray schema' (and 'qxray discover --env <env> --format json' if tables/deployments changed), update the YAML to valid fields/queries, verify with 'qxray validate <file>', re-run the original qxray command, and summarize what you fixed at the end.",
-		"If a provider is unreachable or missing in 'qxray doctor --env <env>' while credentials may exist under outdated/different key names in .env, inspect .env key names (NEVER print secret values) against ~/.config/qxray/.env.example, ask user confirmation before updating .env (mode 0600, single-quoted), and re-run.",
 		"Always ask explicit user confirmation before modifying repo-tracked ./.qxray.yaml or global ~/.config/qxray/rules/*.yaml.",
+	}
+	connectivityGuidanceSteps = []string{
+		"One or more infrastructure providers were unreachable or timed out (see gaps). Do NOT edit workspace YAML files for network/VPN timeouts.",
+		"Run 'qxray doctor --env <env>' to check provider reachability and verify VPN/network access.",
+		"If credentials may exist under outdated/different key names in .env, inspect .env key names (NEVER print secret values) against ~/.config/qxray/.env.example, ask user confirmation before updating .env (mode 0600, single-quoted), and retry.",
 	}
 	extendGuidanceSteps = []string{
 		"If no workspace matched or a table/deployment was missing, run 'qxray discover --env <env> --format json' (or inspect project models/manifests) and 'qxray schema' to automatically create or update ~/.config/qxray/workspaces/<name>.yaml, verify with 'qxray validate <file>' (strictly read-only SQL), re-run qxray, and summarize the YAML update at the end of your reply.",
@@ -173,11 +177,13 @@ func RenderAIBundle(rep *probe.Report) (string, error) {
 	if rep == nil {
 		return "{}", nil
 	}
+	timeline := compactTimeline(rep.Timeline)
+	hasTimeline := len(timeline) > 0
 	evidence := make([]aiStage, 0, len(rep.Stages))
 	for _, st := range rep.Stages {
 		entry := aiStage{Name: st.Name, Status: st.Status, Provider: st.Provider, Summary: st.Summary}
 		if len(st.Data) > 0 {
-			if compacted := compactStageData(st.Name, st.Data); len(compacted) > 0 {
+			if compacted := compactStageData(st.Name, st.Data, hasTimeline); len(compacted) > 0 {
 				entry.Data = compacted
 			}
 		}
@@ -186,12 +192,17 @@ func RenderAIBundle(rep *probe.Report) (string, error) {
 
 	guidance := aiGuidance{Action: "setup_env_and_doctor", Steps: setupGuidanceSteps}
 	if len(rep.ProvidersUsed) > 0 {
-		needsAutoFix := slices.ContainsFunc(rep.Gaps, func(g probe.Gap) bool {
-			return g.Reason == "yaml_validation_errors" || g.Reason == "query_errors" || g.Reason == "unreachable"
+		hasConfigErr := slices.ContainsFunc(rep.Gaps, func(g probe.Gap) bool {
+			return g.Reason == "yaml_validation_errors" || g.Reason == "query_errors"
+		})
+		hasUnreachable := slices.ContainsFunc(rep.Gaps, func(g probe.Gap) bool {
+			return g.Reason == "unreachable"
 		})
 		switch {
-		case needsAutoFix:
+		case hasConfigErr:
 			guidance = aiGuidance{Action: "auto_fix_config_and_retry", Steps: autoFixGuidanceSteps}
+		case hasUnreachable:
+			guidance = aiGuidance{Action: "check_connectivity_or_env", Steps: connectivityGuidanceSteps}
 		case len(rep.Gaps) > 0:
 			guidance = aiGuidance{Action: "fill_gaps_and_propose_yaml", Steps: extendGuidanceSteps}
 		default:
@@ -209,7 +220,7 @@ func RenderAIBundle(rep *probe.Report) (string, error) {
 		Context:       rep.Context,
 		Verdict:       rep.Verdict,
 		Findings:      rep.Findings,
-		Timeline:      compactTimeline(rep.Timeline),
+		Timeline:      timeline,
 		Evidence:      evidence,
 		Gaps:          rep.Gaps,
 		DurationMs:    rep.DurationMs,
@@ -217,7 +228,7 @@ func RenderAIBundle(rep *probe.Report) (string, error) {
 	}, true)
 }
 
-func compactStageData(stageName string, data map[string]any) map[string]any {
+func compactStageData(stageName string, data map[string]any, omitDuplicateLogs bool) map[string]any {
 	_, hasHealthyQueues := data["healthy_queues"]
 	if queues, ok := data["queues"].([]probe.RabbitQueueInfo); ok || hasHealthyQueues {
 		var problem []probe.RabbitQueueInfo
@@ -316,8 +327,12 @@ func compactStageData(stageName string, data map[string]any) map[string]any {
 		}
 		if logs, ok := data["matched_logs"]; ok {
 			if typed, ok := logs.([]probe.LogEntry); ok {
-				out["matched_logs"] = compactMatchedLogs(typed)
-			} else {
+				if omitDuplicateLogs {
+					out["matched_logs_count"] = len(typed)
+				} else {
+					out["matched_logs"] = compactMatchedLogs(typed)
+				}
+			} else if !omitDuplicateLogs {
 				out["matched_logs"] = logs
 			}
 		}
@@ -326,7 +341,12 @@ func compactStageData(stageName string, data map[string]any) map[string]any {
 
 	if logs, ok := data["sample_logs"].([]probe.LogEntry); ok {
 		out := maps.Clone(data)
-		out["sample_logs"] = compactMatchedLogs(logs)
+		if omitDuplicateLogs {
+			delete(out, "sample_logs")
+			out["sample_logs_count"] = len(logs)
+		} else {
+			out["sample_logs"] = compactMatchedLogs(logs)
+		}
 		return out
 	}
 	if logs, ok := data["recent_sample"].([]probe.LogEntry); ok {
@@ -401,7 +421,7 @@ func compactTimeline(items []probe.TimelineEvent) []probe.TimelineEvent {
 		return nil
 	}
 	seen := make(map[string]bool, len(items))
-	out := make([]probe.TimelineEvent, 0, min(len(items), 12))
+	out := make([]probe.TimelineEvent, 0, min(len(items), 18))
 	for _, ev := range items {
 		key := ev.Source + "\x00" + ev.Event
 		if seen[key] {
@@ -409,7 +429,7 @@ func compactTimeline(items []probe.TimelineEvent) []probe.TimelineEvent {
 		}
 		seen[key] = true
 		out = append(out, ev)
-		if len(out) >= 12 {
+		if len(out) >= 18 {
 			break
 		}
 	}

@@ -207,7 +207,7 @@ func TestRenderTextShowsScannedPodsAndCompactsPreCompactedData(t *testing.T) {
 			{Name: "cron-done", Phase: "Succeeded", Ready: false},
 			{Name: "crash-1", Phase: "Running", Ready: false, Reason: "CrashLoopBackOff"},
 		},
-	})
+	}, false)
 	if compacted["healthy_pods"] != 51 {
 		t.Fatalf("expected healthy_pods=51 (50 pre-counted + 1 Succeeded), got %v", compacted["healthy_pods"])
 	}
@@ -215,4 +215,80 @@ func TestRenderTextShowsScannedPodsAndCompactsPreCompactedData(t *testing.T) {
 	if len(pods) != 1 || pods[0].Name != "crash-1" {
 		t.Fatalf("expected only crash-1 kept, got %+v", pods)
 	}
+}
+
+func TestRenderAIBundleDedupsTimelineLogsAndSeparatesConnectivityGuidance(t *testing.T) {
+	t.Run("omits_duplicate_stage_logs_when_timeline_present", func(t *testing.T) {
+		rep := &probe.Report{
+			Mode:          "check",
+			Env:           "staging",
+			Workspace:     "orders",
+			ProvidersUsed: []string{"direct:k8s", "direct:k8s-logs"},
+			Timeline: []probe.TimelineEvent{
+				{Timestamp: "2026-12-22T07:00:00Z", Source: "order-api-1", Level: "ERROR", Event: "upstream failed"},
+			},
+			Stages: []probe.StageResult{
+				{
+					Name: "0. Trace Logs", Status: probe.SeverityOK, Provider: "direct:k8s-logs",
+					Data: map[string]any{
+						"apps":        []string{"order-api"},
+						"sample_logs": []probe.LogEntry{{App: "order-api", Pod: "order-api-1", Level: "ERROR", Message: "upstream failed"}},
+					},
+				},
+				{
+					Name: "6. Kubernetes & Logs", Status: probe.SeverityOK, Provider: "direct:k8s",
+					Data: map[string]any{
+						"healthy_pods": 2,
+						"matched_logs": []probe.LogEntry{{App: "order-api", Pod: "order-api-1", Level: "ERROR", Message: "upstream failed"}},
+					},
+				},
+			},
+		}
+		out, err := RenderAIBundle(rep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed struct {
+			Timeline []probe.TimelineEvent `json:"timeline"`
+			Evidence []struct {
+				Name string         `json:"name"`
+				Data map[string]any `json:"data"`
+			} `json:"evidence"`
+		}
+		if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		if len(parsed.Timeline) != 1 {
+			t.Fatalf("expected timeline preserved, got %+v", parsed.Timeline)
+		}
+		if _, dup := parsed.Evidence[0].Data["sample_logs"]; dup || parsed.Evidence[0].Data["sample_logs_count"].(float64) != 1 {
+			t.Fatalf("expected sample_logs replaced by count, got %+v", parsed.Evidence[0].Data)
+		}
+		if _, dup := parsed.Evidence[1].Data["matched_logs"]; dup || parsed.Evidence[1].Data["matched_logs_count"].(float64) != 1 {
+			t.Fatalf("expected matched_logs replaced by count, got %+v", parsed.Evidence[1].Data)
+		}
+	})
+
+	t.Run("unreachable_gap_uses_connectivity_guidance_not_yaml_autofix", func(t *testing.T) {
+		rep := &probe.Report{
+			Mode:          "check",
+			Env:           "staging",
+			ProvidersUsed: []string{"direct:k8s"},
+			Gaps:          []probe.Gap{{Probe: "workspace.orders", Reason: "unreachable", Hint: "db default unreachable: dial timeout"}},
+		}
+		out, err := RenderAIBundle(rep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b aiBundle
+		if err := json.Unmarshal([]byte(out), &b); err != nil {
+			t.Fatal(err)
+		}
+		if b.AIGuidance.Action != "check_connectivity_or_env" {
+			t.Fatalf("expected check_connectivity_or_env guidance, got %q", b.AIGuidance.Action)
+		}
+		if strings.Contains(out, "auto_fix_config_and_retry") {
+			t.Fatalf("did not expect YAML auto-fix guidance on connectivity timeout")
+		}
+	})
 }

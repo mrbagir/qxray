@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1031,6 +1032,99 @@ func TestTraceAppsRuleSnippetAndWorkspaceDBDeduplication(t *testing.T) {
 		}
 		if !slices.Equal(dbFindings, want) {
 			t.Fatalf("got WORKSPACE_DB findings %v, want %v", dbFindings, want)
+		}
+	})
+
+	t.Run("workspace_db_fails_fast_per_unreachable_db_alias", func(t *testing.T) {
+		wsReg := &Registry{
+			Workspaces: map[string]WorkspaceSpec{
+				"payments": {
+					Name: "payments",
+					Queries: []YAMLQuery{
+						{ID: "q1", DB: "default", SQL: "SELECT 1 WHERE id = $1", Params: []string{"task_id"}},
+						{ID: "q2", DB: "default", SQL: "SELECT 2 WHERE id = $1", Params: []string{"task_id"}},
+						{ID: "q3", DB: "default", SQL: "SELECT 3 WHERE id = $1", Params: []string{"task_id"}},
+						{ID: "q_other", DB: "audit", SQL: "SELECT 4 WHERE id = $1", Params: []string{"task_id"}},
+					},
+				},
+			},
+		}
+		fb := &fakeBackend{
+			env:  "staging",
+			ns:   "staging",
+			caps: Capabilities{DB: true},
+			queryHandler: func(dbAlias, _ string, _ ...any) (*QueryResult, error) {
+				if dbAlias == "default" {
+					return nil, errors.New("failed to connect to `database=app`: dial error: timeout: context deadline exceeded")
+				}
+				return &QueryResult{Provider: "direct:postgres:audit", RowCount: 0}, nil
+			},
+		}
+		rep := NewEngine(fb, wsReg).Investigate(context.Background(), "12345", "payments", false, nil)
+		// Only q1 (on default) + q_other (on audit) should execute; q2 & q3 skipped on unreachable default DB.
+		if len(fb.querySQLs) != 2 {
+			t.Fatalf("expected 2 DB executions (1 on unreachable default + 1 on audit), got %d: %v", len(fb.querySQLs), fb.querySQLs)
+		}
+		if !slices.ContainsFunc(rep.Gaps, func(g Gap) bool {
+			return g.Probe == "workspace.payments" && g.Reason == "unreachable" && strings.Contains(g.Hint, "skipped 2 remaining")
+		}) {
+			t.Fatalf("expected unreachable gap with skipped count, got %+v", rep.Gaps)
+		}
+	})
+
+	t.Run("workspace_db_sql_error_still_runs_remaining_and_reports_query_errors", func(t *testing.T) {
+		wsReg := &Registry{
+			Workspaces: map[string]WorkspaceSpec{
+				"payments": {
+					Name: "payments",
+					Queries: []YAMLQuery{
+						{ID: "bad_sql", DB: "default", SQL: "SELECT * FROM missing WHERE id = $1", Params: []string{"task_id"}},
+						{ID: "next_sql", DB: "default", SQL: "SELECT * FROM other WHERE id = $1", Params: []string{"task_id"}},
+					},
+				},
+			},
+		}
+		fb := &fakeBackend{
+			env:  "staging",
+			ns:   "staging",
+			caps: Capabilities{DB: true},
+			queryHandler: func(_, _ string, _ ...any) (*QueryResult, error) {
+				return nil, errors.New(`ERROR: relation "missing" does not exist (SQLSTATE 42P01)`)
+			},
+		}
+		rep := NewEngine(fb, wsReg).Investigate(context.Background(), "12345", "payments", false, nil)
+		if len(fb.querySQLs) != 2 {
+			t.Fatalf("expected SQL error NOT to short-circuit subsequent queries, got %d executions", len(fb.querySQLs))
+		}
+		if !slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Probe == "workspace.payments" && g.Reason == "query_errors" }) {
+			t.Fatalf("expected query_errors gap for SQLSTATE error, got %+v", rep.Gaps)
+		}
+	})
+
+	t.Run("json_response_ignores_prefixed_zero_success_codes", func(t *testing.T) {
+		okRow := map[string]any{
+			"response": map[string]any{
+				"response": map[string]any{
+					"errorCode":       "PAY-00",
+					"responseCode":    "00",
+					"responseMessage": "Approved or Completed Successfully",
+				},
+			},
+		}
+		if got := extractRowError(okRow); got != "" {
+			t.Fatalf("expected prefixed zero errorCode PAY-00 ignored, got %q", got)
+		}
+		failRow := map[string]any{
+			"response": map[string]any{
+				"response": map[string]any{
+					"errorCode":       "GW-999",
+					"responseCode":    "99",
+					"responseMessage": "Invalid ExternalId",
+				},
+			},
+		}
+		if got := extractRowError(failRow); !strings.Contains(got, "GW-999") || !strings.Contains(got, "Invalid ExternalId") {
+			t.Fatalf("expected GW-999 error extracted, got %q", got)
 		}
 	})
 }

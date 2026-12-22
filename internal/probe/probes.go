@@ -3,7 +3,9 @@ package probe
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 	"time"
@@ -26,13 +28,38 @@ func hasEmptyQueryParam(args []any) bool {
 	})
 }
 
+func isDBUnreachableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, tok := range []string{
+		"failed to connect", "dial error", "dial tcp", "connection refused",
+		"no such host", "i/o timeout", "context deadline exceeded",
+		"network is unreachable", "connection reset by peer", "bad connection",
+	} {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) runLookupQueries(ctx context.Context, wsName string, queries []YAMLQuery, rctx *ResolvedContext) (StageResult, []Finding, []TimelineEvent, *Gap) {
 	start := time.Now()
 	results := make(map[string]any)
 	var errs []string
 	var findings []Finding
 	var timeline []TimelineEvent
-	totalRows, executed, lastProv := 0, 0, ""
+	unreachableDB := make(map[string]int)
+	totalRows, executed, connErrs, sqlErrs, lastProv := 0, 0, 0, 0, ""
 
 	for _, q := range queries {
 		if !matchesQueryWhen(q.When, *rctx) {
@@ -42,10 +69,22 @@ func (e *Engine) runLookupQueries(ctx context.Context, wsName string, queries []
 		if hasEmptyQueryParam(args) {
 			continue
 		}
+		dbKey := cmp.Or(strings.TrimSpace(q.DB), "default")
+		if _, dead := unreachableDB[dbKey]; dead {
+			unreachableDB[dbKey]++
+			continue
+		}
 		executed++
 		res, err := e.backend.QueryDB(ctx, q.DB, q.SQL, args...)
 		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", q.ID, err))
+			if isDBUnreachableErr(err) {
+				connErrs++
+				unreachableDB[dbKey] = 0
+				errs = append(errs, fmt.Sprintf("db %s unreachable: %v", dbKey, err))
+			} else {
+				sqlErrs++
+				errs = append(errs, fmt.Sprintf("%s: %v", q.ID, err))
+			}
 			continue
 		}
 		lastProv = res.Provider
@@ -83,21 +122,29 @@ func (e *Engine) runLookupQueries(ctx context.Context, wsName string, queries []
 		}, nil, nil, nil
 	}
 
+	totalSkipped := 0
+	for _, n := range unreachableDB {
+		totalSkipped += n
+	}
 	status := SeverityOK
 	var gap *Gap
 	if len(errs) > 0 && totalRows == 0 {
 		status = SeverityWarn
-		gap = &Gap{Probe: "lookup." + wsName, Reason: "query_errors", Hint: strings.Join(errs, "; ")}
+		gap = buildDBQueryGap("lookup."+wsName, errs, connErrs, sqlErrs, totalSkipped)
 	}
 	provLabel := cmp.Or(lastProv, "sql")
 	if lastProv == "" && len(errs) > 0 {
 		provLabel = "none"
 	}
+	summary := fmt.Sprintf("%d row(s) across %d lookup queries (%d errors)", totalRows, executed, len(errs))
+	if totalSkipped > 0 {
+		summary = fmt.Sprintf("%d row(s) across %d/%d lookup queries (%d errors, %d skipped on unreachable db)", totalRows, executed, executed+totalSkipped, len(errs), totalSkipped)
+	}
 	return StageResult{
 		Name:       "1. Lookup DB",
 		Status:     status,
 		Provider:   provLabel,
-		Summary:    fmt.Sprintf("%d row(s) across %d lookup queries (%d errors)", totalRows, executed, len(errs)),
+		Summary:    summary,
 		Data:       results,
 		DurationMs: time.Since(start).Milliseconds(),
 	}, findings, timeline, gap
@@ -108,7 +155,8 @@ func (e *Engine) runWorkspaceQueries(ctx context.Context, wsName, stageName, gap
 	results := make(map[string]any)
 	var errs []string
 	var findings []Finding
-	totalRows, executed, lastProv := 0, 0, ""
+	unreachableDB := make(map[string]int)
+	totalRows, executed, connErrs, sqlErrs, lastProv := 0, 0, 0, 0, ""
 
 	for _, q := range queries {
 		if !matchesQueryWhen(q.When, rctx) {
@@ -118,10 +166,22 @@ func (e *Engine) runWorkspaceQueries(ctx context.Context, wsName, stageName, gap
 		if hasEmptyQueryParam(args) {
 			continue
 		}
+		dbKey := cmp.Or(strings.TrimSpace(q.DB), "default")
+		if _, dead := unreachableDB[dbKey]; dead {
+			unreachableDB[dbKey]++
+			continue
+		}
 		executed++
 		res, err := e.backend.QueryDB(ctx, q.DB, q.SQL, args...)
 		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", q.ID, err))
+			if isDBUnreachableErr(err) {
+				connErrs++
+				unreachableDB[dbKey] = 0
+				errs = append(errs, fmt.Sprintf("db %s unreachable: %v", dbKey, err))
+			} else {
+				sqlErrs++
+				errs = append(errs, fmt.Sprintf("%s: %v", q.ID, err))
+			}
 			continue
 		}
 		lastProv = res.Provider
@@ -162,24 +222,47 @@ func (e *Engine) runWorkspaceQueries(ctx context.Context, wsName, stageName, gap
 		}, nil, nil
 	}
 
+	totalSkipped := 0
+	for _, n := range unreachableDB {
+		totalSkipped += n
+	}
 	status := SeverityOK
 	var gap *Gap
 	if len(errs) > 0 && totalRows == 0 {
 		status = SeverityWarn
-		gap = &Gap{Probe: gapProbe, Reason: "query_errors", Hint: strings.Join(errs, "; ")}
+		gap = buildDBQueryGap(gapProbe, errs, connErrs, sqlErrs, totalSkipped)
 	}
 	provLabel := cmp.Or(lastProv, "sql")
 	if lastProv == "" && len(errs) > 0 {
 		provLabel = "none"
 	}
+	summary := fmt.Sprintf("%d total row(s) across %d queries (%d errors)", totalRows, executed, len(errs))
+	if totalSkipped > 0 {
+		summary = fmt.Sprintf("%d total row(s) across %d/%d queries (%d errors, %d skipped on unreachable db)", totalRows, executed, executed+totalSkipped, len(errs), totalSkipped)
+	}
 	return StageResult{
 		Name:       stageName,
 		Status:     status,
 		Provider:   provLabel,
-		Summary:    fmt.Sprintf("%d total row(s) across %d queries (%d errors)", totalRows, executed, len(errs)),
+		Summary:    summary,
 		Data:       results,
 		DurationMs: time.Since(start).Milliseconds(),
 	}, findings, gap
+}
+
+func buildDBQueryGap(probeName string, errs []string, connErrs, sqlErrs, skipped int) *Gap {
+	hint := strings.Join(errs, "; ")
+	if skipped > 0 {
+		hint += fmt.Sprintf(" (skipped %d remaining query/queries on unreachable db)", skipped)
+	}
+	if sqlErrs == 0 && connErrs > 0 {
+		return &Gap{
+			Probe:  probeName,
+			Reason: "unreachable",
+			Hint:   hint + " — Verify VPN/network connectivity and DB credentials with 'qxray doctor'.",
+		}
+	}
+	return &Gap{Probe: probeName, Reason: "query_errors", Hint: hint}
 }
 
 func (e *Engine) runRabbitProbe(ctx context.Context, filters []string) (StageResult, []Finding, *Gap) {

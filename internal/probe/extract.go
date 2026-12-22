@@ -377,12 +377,19 @@ func jsonScalarStr(v any) string {
 }
 
 func isSuccessCode(code string) bool {
-	switch strings.ToLower(strings.TrimSpace(code)) {
-	case "", "0", "00", "000", "0000", "200", "201", "202", "ok", "success":
+	c := strings.ToLower(strings.TrimSpace(code))
+	switch c {
+	case "", "200", "201", "202", "ok", "success", "none", "null":
 		return true
-	default:
-		return false
 	}
+	if strings.Trim(c, "0") == "" {
+		return true
+	}
+	if i := strings.LastIndexByte(c, '-'); i > 0 {
+		suffix := c[i+1:]
+		return suffix != "" && strings.Trim(suffix, "0") == ""
+	}
+	return false
 }
 
 func clusterLogs(logs []LogEntry) ([]map[string]any, []string, []string) {
