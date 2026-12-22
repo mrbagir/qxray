@@ -936,3 +936,101 @@ func TestNoMatchingPodsGapAndDynamicWindowHintsAndBroadTail(t *testing.T) {
 		}
 	})
 }
+
+func TestTraceAppsRuleSnippetAndWorkspaceDBDeduplication(t *testing.T) {
+	reg, _ := LoadRegistry("", "")
+
+	t.Run("trace_populates_apps_and_prefers_pod_in_timeline", func(t *testing.T) {
+		fb := &fakeBackend{
+			env:  "staging",
+			ns:   "staging",
+			caps: Capabilities{Logs: true},
+			logs: []LogEntry{
+				{Timestamp: "2026-12-22T02:51:28Z", App: "billing-worker", Pod: "billing-worker-74d5cb75dd-rb8cj", Level: "ERROR", Message: "rpc error: code = Internal"},
+				{Timestamp: "2026-12-22T02:51:29Z", Pod: "gateway-1", Level: "INFO", Message: "finished"},
+			},
+		}
+		rep := NewEngine(fb, reg).Trace(context.Background(), "trc-123", "", "", 180)
+		if !slices.Equal(rep.Context.Apps, []string{"billing-worker", "gateway-1"}) {
+			t.Fatalf("unexpected Context.Apps: %v", rep.Context.Apps)
+		}
+		if len(rep.Stages) == 0 || !strings.Contains(rep.Stages[0].Summary, "across 2 app(s)") {
+			t.Fatalf("expected 'across 2 app(s)' in trace summary, got %+v", rep.Stages)
+		}
+		if len(rep.Timeline) == 0 || rep.Timeline[0].Source != "billing-worker-74d5cb75dd-rb8cj" {
+			t.Fatalf("expected exact pod name in timeline source, got %+v", rep.Timeline)
+		}
+	})
+
+	t.Run("rule_match_snippet_unescapes_quotes", func(t *testing.T) {
+		fb := &fakeBackend{
+			env:  "staging",
+			ns:   "staging",
+			caps: Capabilities{K8s: true, Logs: true},
+			logs: []LogEntry{{Timestamp: "2026-12-22T02:51:28Z", Pod: "pay-api-1", Level: "INFO", Message: `{"response":"{\"response\":{\"errorCode\":\"ES-005\"}}"}`}},
+		}
+		rep := NewEngine(fb, reg).Recent(context.Background(), 60, "", "pay-api", "ES-005", 500, false)
+		want := `match='"errorCode":"ES-005"'`
+		if !slices.ContainsFunc(rep.Findings, func(f Finding) bool { return f.Category == "DOWNSTREAM" && strings.Contains(f.Message, want) }) {
+			t.Fatalf("expected clean match snippet %s in findings, got %+v", want, rep.Findings)
+		}
+	})
+
+	t.Run("trace_zero_logs_verdict_hints_app_when_unset", func(t *testing.T) {
+		fb := &fakeBackend{env: "staging", ns: "staging", caps: Capabilities{Logs: true}}
+		repNoApp := NewEngine(fb, reg).Trace(context.Background(), "trc-missing", "", "", 7*24*60)
+		if !strings.Contains(repNoApp.Verdict.Summary, "--app <deployment>") {
+			t.Fatalf("expected --app hint in verdict when no --app passed, got %q", repNoApp.Verdict.Summary)
+		}
+		repWithApp := NewEngine(fb, reg).Trace(context.Background(), "trc-missing", "", "billing-worker", 24*60)
+		if strings.Contains(repWithApp.Verdict.Summary, "--app <deployment>") {
+			t.Fatalf("did not expect --app hint when --app was already provided, got %q", repWithApp.Verdict.Summary)
+		}
+	})
+
+	t.Run("workspace_db_deduplicates_identical_row_errors", func(t *testing.T) {
+		wsReg := &Registry{
+			Workspaces: map[string]WorkspaceSpec{
+				"payments": {
+					Name: "payments",
+					Queries: []YAMLQuery{{
+						ID:     "tx_rows",
+						DB:     "default",
+						SQL:    "SELECT id, error_message FROM tx WHERE task_id = $1",
+						Params: []string{"task_id"},
+					}},
+				},
+			},
+		}
+		fb := &fakeBackend{
+			env:  "staging",
+			ns:   "staging",
+			caps: Capabilities{DB: true},
+			queryHandler: func(_, _ string, _ ...any) (*QueryResult, error) {
+				return &QueryResult{
+					Provider: "direct:postgres:app",
+					RowCount: 3,
+					Rows: []map[string]any{
+						{"id": 1, "error_message": "Duplicate External ID"},
+						{"id": 2, "error_message": "Duplicate External ID"},
+						{"id": 3, "error_message": "Insufficient Balance"},
+					},
+				}, nil
+			},
+		}
+		rep := NewEngine(fb, wsReg).Investigate(context.Background(), "12345", "payments", false, nil)
+		var dbFindings []string
+		for _, f := range rep.Findings {
+			if f.Category == "WORKSPACE_DB" {
+				dbFindings = append(dbFindings, f.Message)
+			}
+		}
+		want := []string{
+			"payments.tx_rows: error_message=Duplicate External ID (2 rows)",
+			"payments.tx_rows: error_message=Insufficient Balance",
+		}
+		if !slices.Equal(dbFindings, want) {
+			t.Fatalf("got WORKSPACE_DB findings %v, want %v", dbFindings, want)
+		}
+	})
+}

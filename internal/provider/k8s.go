@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ var (
 		"PASS", "SECRET", "TOKEN", "API_KEY", "APIKEY",
 		"ACCESS_KEY", "PRIVATE_KEY", "AUTH", "DSN", "PWD", "CRED", "CERT",
 	}
+	k8sDeploymentPodSuffixRe = regexp.MustCompile(`-[a-z0-9]{8,10}-[a-z0-9]{5}$`)
 )
 
 func (c *K8sClient) Ping(ctx context.Context) error {
@@ -598,6 +600,7 @@ func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container str
 		}
 	}
 
+	appName := k8sDeploymentPodSuffixRe.ReplaceAllString(podName, "")
 	podLabel := podName
 	if previous {
 		podLabel += ":previous"
@@ -618,6 +621,7 @@ func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container str
 		entries = append(entries, probe.LogEntry{
 			Timestamp: ts,
 			Namespace: targetNS,
+			App:       appName,
 			Pod:       podLabel,
 			TraceID:   extractTraceID(redacted),
 			Level:     detectLogLevel(redacted),

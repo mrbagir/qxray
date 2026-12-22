@@ -128,14 +128,26 @@ func (e *Engine) runWorkspaceQueries(ctx context.Context, wsName, stageName, gap
 		totalRows += res.RowCount
 		if res.RowCount > 0 {
 			results[q.ID] = res.Rows
+			var errOrder []string
+			errCounts := make(map[string]int)
 			for _, row := range res.Rows {
 				if errMsg := extractRowError(row); errMsg != "" {
-					findings = append(findings, Finding{
-						Severity: SeverityCrit,
-						Category: "WORKSPACE_DB",
-						Message:  fmt.Sprintf("%s.%s: %s", wsName, q.ID, errMsg),
-					})
+					if errCounts[errMsg] == 0 {
+						errOrder = append(errOrder, errMsg)
+					}
+					errCounts[errMsg]++
 				}
+			}
+			for _, errMsg := range errOrder {
+				msg := fmt.Sprintf("%s.%s: %s", wsName, q.ID, errMsg)
+				if n := errCounts[errMsg]; n > 1 {
+					msg += fmt.Sprintf(" (%d rows)", n)
+				}
+				findings = append(findings, Finding{
+					Severity: SeverityCrit,
+					Category: "WORKSPACE_DB",
+					Message:  msg,
+				})
 			}
 		}
 	}

@@ -27,6 +27,10 @@ func TestText(t *testing.T) {
 		{name: "bare_token_and_pass", in: "token=PLAIN_TOK_5555 pass=SHORT_PASS_4444", forbid: "PLAIN_TOK_5555", want: "token=<REDACTED> pass=<REDACTED>"},
 		{name: "curl_basic_auth", in: "curl -u myuser:MyCurlPass3333 https://api.example.local/pay", forbid: "MyCurlPass3333", want: "curl -u myuser:<REDACTED> https://api.example.local/pay"},
 		{name: "https_url_creds", in: "https://user:UrlPass2222@api.example.com/v1/pay", forbid: "UrlPass2222", want: "https://user:<REDACTED>@api.example.com/v1/pay"},
+		{name: "go_header_map_basic_auth", in: "map[Accept:[application/json] Authorization:[Basic dXNlcjpzZWNyZXRwYXNz] Content-Type:[application/json]]", forbid: "dXNlcjpzZWNyZXRwYXNz", want: "Authorization:[<AUTH_REDACTED>] Content-Type:[application/json]"},
+		{name: "go_header_map_short_bearer", in: "map[Authorization:[Bearer tok123] Host:[api.example.com]]", forbid: "tok123", want: "Authorization:[<AUTH_REDACTED>] Host:[api.example.com]"},
+		{name: "go_header_map_cookie_and_apikey", in: "map[Cookie:[sid=SECRET_SID_123] X-Api-Key:[API_KEY_SECRET_456] User-Agent:[go-resty]]", forbid: "SECRET_SID_123", want: "Cookie:[<COOKIE_REDACTED>] X-Api-Key:[<REDACTED>] User-Agent:[go-resty]"},
+		{name: "escaped_json_basic_auth", in: `{\"Authorization\":\"Basic dXNlcjpzZWNyZXQ=\",\"password\":\"MySecret99\"}`, forbid: "dXNlcjpzZWNyZXQ=", want: `{\"Authorization\":\"<AUTH_REDACTED>\",\"password\":\"<REDACTED>\"}`},
 		{name: "safe_words_not_redacted", in: "compass: north, bypass=true", forbid: "<REDACTED>", want: "compass: north, bypass=true"},
 	}
 

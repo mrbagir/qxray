@@ -27,18 +27,21 @@ func NewEngine(backend InfraBackend, registry *Registry) *Engine {
 // An empty map means all configured stages are enabled.
 type StageFilter map[string]bool
 
-var stageAliases = map[string]string{
-	"lookup":    "lookup",
-	"db":        "db",
-	"workspace": "db",
-	"rabbit":    "rabbit",
-	"rabbitmq":  "rabbit",
-	"redis":     "redis",
-	"rundeck":   "rundeck",
-	"k8s":       "k8s",
-	"pods":      "k8s",
-	"logs":      "k8s",
-}
+var (
+	escapedQuoteRe = regexp.MustCompile(`\\+"`)
+	stageAliases   = map[string]string{
+		"lookup":    "lookup",
+		"db":        "db",
+		"workspace": "db",
+		"rabbit":    "rabbit",
+		"rabbitmq":  "rabbit",
+		"redis":     "redis",
+		"rundeck":   "rundeck",
+		"k8s":       "k8s",
+		"pods":      "k8s",
+		"logs":      "k8s",
+	}
+)
 
 // ParseStageFilter parses a comma-separated --only list into canonical stage names.
 func ParseStageFilter(raw string) (StageFilter, error) {
@@ -192,8 +195,8 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint, appFilter st
 			appSet[a] = struct{}{}
 		}
 		for _, l := range logs {
-			if l.App != "" {
-				appSet[l.App] = struct{}{}
+			if app := cmp.Or(strings.TrimSpace(l.App), strings.TrimSpace(l.Pod)); app != "" {
+				appSet[app] = struct{}{}
 			}
 			if rep.Context.ID == "" {
 				if m := entityIDExtractRe.FindStringSubmatch(l.Message + " " + l.Raw); len(m) > 1 {
@@ -693,15 +696,16 @@ func (e *Engine) evaluateLogRules(rep *Report, logs []LogEntry) {
 		for _, l := range logs {
 			if snippet, ok := rule.matchLog(l); ok {
 				matched[rule.ID] = true
+				snippet = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(escapedQuoteRe.ReplaceAllString(snippet, `"`))
 				if len(snippet) > 80 {
 					snippet = snippet[:80] + "..."
 				}
 				src := cmp.Or(strings.TrimSpace(l.Pod), strings.TrimSpace(l.App))
 				msg := rule.Message
 				if src != "" {
-					msg += fmt.Sprintf(" [rule=%s source=%s match=%q]", rule.ID, src, snippet)
+					msg += fmt.Sprintf(" [rule=%s source=%s match='%s']", rule.ID, src, snippet)
 				} else {
-					msg += fmt.Sprintf(" [rule=%s match=%q]", rule.ID, snippet)
+					msg += fmt.Sprintf(" [rule=%s match='%s']", rule.ID, snippet)
 				}
 				if rule.Hint != "" {
 					msg += " Hint: " + rule.Hint
@@ -768,7 +772,11 @@ func finalizeReport(rep *Report, providers []string, start time.Time) {
 		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: "No running pods matched the requested --app filter in this namespace (run 'qxray discover' to check actual deployment names)."}
 	case rep.Mode == "trace" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_logs_found" }) && rep.Context.ID == "":
 		mins := cmp.Or(rep.Context.LastWindowMinute, 180)
-		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: fmt.Sprintf("No logs matched this trace identifier in the last %d minutes (%s).", mins, widenWindowAdvice(mins))}
+		advice := widenWindowAdvice(mins)
+		if len(rep.Context.Apps) == 0 {
+			advice += ", or pass --app <deployment> to search live K8s pod logs"
+		}
+		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: fmt.Sprintf("No logs matched this trace identifier in the last %d minutes (%s).", mins, advice)}
 	case rep.Mode == "recent" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_matching_pods" }):
 		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: "No running pods matched the requested --app filter in this namespace (run 'qxray discover' to check actual deployment names)."}
 	case rep.Mode == "recent" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_logs_found" }):
@@ -805,7 +813,7 @@ func appendLogTimeline(rep *Report, logs []LogEntry, limit int) {
 	for _, l := range logs[:min(len(logs), limit)] {
 		rep.Timeline = append(rep.Timeline, TimelineEvent{
 			Timestamp: l.Timestamp,
-			Source:    cmp.Or(strings.TrimSpace(l.App), strings.TrimSpace(l.Pod), "log"),
+			Source:    cmp.Or(strings.TrimSpace(l.Pod), strings.TrimSpace(l.App), "log"),
 			Level:     l.Level,
 			Event:     l.Message,
 		})

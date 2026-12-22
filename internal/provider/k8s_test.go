@@ -686,3 +686,31 @@ func TestChainDiscoverFiltersDeploymentsAndQueues(t *testing.T) {
 		t.Fatalf("unexpected filtered queues: %v", res.RabbitQueues)
 	}
 }
+
+func TestK8sFetchPodLogsInfersAppFromPodName(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("2026-12-22T02:51:28.003Z {\"level\":\"error\",\"message\":\"upstream failed\"}\n"))
+	}))
+	defer srv.Close()
+
+	c := NewK8sClient(config.EnvProfile{K8SServer: srv.URL, K8SToken: "tok", K8SNamespace: "staging"})
+	cases := []struct {
+		name    string
+		pod     string
+		wantApp string
+	}{
+		{name: "deployment_pod", pod: "billing-worker-74d5cb75dd-rb8cj", wantApp: "billing-worker"},
+		{name: "statefulset_pod", pod: "redis-0", wantApp: "redis-0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			entries, err := c.FetchPodLogs(context.Background(), "staging", tc.pod, "", 60, 100, "", false)
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("FetchPodLogs(%s) got len=%d err=%v", tc.pod, len(entries), err)
+			}
+			if entries[0].App != tc.wantApp || entries[0].Pod != tc.pod {
+				t.Fatalf("got App=%q Pod=%q, want App=%q Pod=%q", entries[0].App, entries[0].Pod, tc.wantApp, tc.pod)
+			}
+		})
+	}
+}
