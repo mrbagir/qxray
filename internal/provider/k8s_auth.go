@@ -275,7 +275,7 @@ func (c *K8sClient) doActiveOnce(ctx context.Context, path, mode, tok string, ja
 	default:
 		return nil, false, nil
 	}
-	if err == nil || (status >= 400 && !isAuthStatus(status)) {
+	if err == nil || !isAuthStatus(status) {
 		return raw, true, err
 	}
 	return nil, false, err

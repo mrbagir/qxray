@@ -168,11 +168,37 @@ func TestAdaptiveLogBudget(t *testing.T) {
 	})
 
 	t.Run("floor_and_ceiling_clamping", func(t *testing.T) {
-		if b := adaptiveCharBudget(1, aiLogTotalBudget, aiLogMinPerEntry, aiLogMaxPerEntry); b != aiLogMaxPerEntry {
-			t.Fatalf("expected maxPer %d for 1 entry, got %d", aiLogMaxPerEntry, b)
+		if b := waterFillBudgets([]int{10000}, aiLogTotalBudget, aiLogMinPerEntry, aiLogMaxPerEntry); b[0] != aiLogMaxPerEntry {
+			t.Fatalf("expected maxPer %d for 1 huge entry, got %d", aiLogMaxPerEntry, b[0])
 		}
-		if b := adaptiveCharBudget(100, aiLogTotalBudget, aiLogMinPerEntry, aiLogMaxPerEntry); b != aiLogMinPerEntry {
-			t.Fatalf("expected minPer %d for 100 entries, got %d", aiLogMinPerEntry, b)
+		many := make([]int, 100)
+		for i := range many {
+			many[i] = 5000
+		}
+		if b := waterFillBudgets(many, aiLogTotalBudget, aiLogMinPerEntry, aiLogMaxPerEntry); b[0] != aiLogMinPerEntry {
+			t.Fatalf("expected minPer %d for 100 huge entries, got %d", aiLogMinPerEntry, b[0])
+		}
+	})
+
+	t.Run("water_fill_gives_unused_budget_to_long_entries", func(t *testing.T) {
+		events := make([]probe.TimelineEvent, 0, 11)
+		for i := range 9 {
+			events = append(events, probe.TimelineEvent{
+				Source: "svc-a",
+				Event:  strings.Repeat(string(rune('a'+i)), 600),
+			})
+		}
+		important := strings.Repeat("x", 1400) + ` externalId="726625769314"`
+		events = append(events,
+			probe.TimelineEvent{Source: "svc-a", Event: important},
+			probe.TimelineEvent{Source: "svc-a", Event: strings.Repeat("z", 3000)},
+		)
+		tl := compactTimeline(events)
+		if len(tl) != 11 {
+			t.Fatalf("expected 11 timeline entries, got %d", len(tl))
+		}
+		if !strings.Contains(tl[9].Event, `externalId="726625769314"`) || len(tl[9].Event) != len(important) {
+			t.Fatalf("expected 1425-char payload preserved untruncated via water-filling, got len=%d", len(tl[9].Event))
 		}
 	})
 }

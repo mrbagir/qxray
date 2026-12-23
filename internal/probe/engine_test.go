@@ -1127,4 +1127,26 @@ func TestTraceAppsRuleSnippetAndWorkspaceDBDeduplication(t *testing.T) {
 			t.Fatalf("expected GW-999 error extracted, got %q", got)
 		}
 	})
+
+	t.Run("trace_summary_counts_only_apps_with_matched_logs", func(t *testing.T) {
+		fbMatch := &fakeBackend{
+			env:  "staging",
+			ns:   "staging",
+			caps: Capabilities{K8s: true, Logs: true},
+			logs: []LogEntry{{Timestamp: "2026-12-23T02:29:00Z", App: "svc-a", Pod: "svc-a-1", Level: "ERROR", Message: "boom"}},
+		}
+		rep := NewEngine(fbMatch, reg).Trace(context.Background(), "trc-1", "", "svc-a,svc-b,svc-c", 60)
+		if len(rep.Context.Apps) != 3 {
+			t.Fatalf("expected Context.Apps to retain explicit apps, got %v", rep.Context.Apps)
+		}
+		if len(rep.Stages) == 0 || !strings.Contains(rep.Stages[0].Summary, "1 log entries across 1 app(s)") {
+			t.Fatalf("expected summary to count only 1 matched app, got %+v", rep.Stages)
+		}
+
+		fbEmpty := &fakeBackend{env: "staging", ns: "staging", caps: Capabilities{K8s: true, Logs: true}}
+		repEmpty := NewEngine(fbEmpty, reg).Trace(context.Background(), "trc-2", "", "svc-a,svc-b", 60)
+		if len(repEmpty.Stages) == 0 || !strings.Contains(repEmpty.Stages[0].Summary, "0 log entries across 0 app(s)") {
+			t.Fatalf("expected 0 matched apps when no logs found, got %+v", repEmpty.Stages)
+		}
+	})
 }

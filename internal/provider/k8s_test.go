@@ -622,7 +622,7 @@ func TestHyperDXDoctorReportsZeroRecentLogs(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v2/sources":
-			_, _ = w.Write([]byte(`{"data":[{"id":"src-1","kind":"log"}]}`))
+			_, _ = w.Write([]byte(`{"data":[{"id":"src-1","name":"cluster-dev-logs","kind":"log"}]}`))
 		case "/api/v2/search":
 			_, _ = w.Write([]byte(`{"data":[],"rows":0}`))
 		default:
@@ -640,7 +640,7 @@ func TestHyperDXDoctorReportsZeroRecentLogs(t *testing.T) {
 	checks := ch.Doctor(context.Background())
 	for _, ck := range checks {
 		if ck.Name == "hyperdx:logs" {
-			if !ck.Reachable || !strings.Contains(ck.Detail, "0 logs in last 60m for ns app-staging") {
+			if !ck.Reachable || !strings.Contains(ck.Detail, `0 logs in last 60m for ns app-staging, source="cluster-dev-logs"`) {
 				t.Fatalf("unexpected hyperdx doctor check: %+v", ck)
 			}
 			return
@@ -712,5 +712,61 @@ func TestK8sFetchPodLogsInfersAppFromPodName(t *testing.T) {
 				t.Fatalf("got App=%q Pod=%q, want App=%q Pod=%q", entries[0].App, entries[0].Pod, tc.wantApp, tc.pod)
 			}
 		})
+	}
+}
+
+func TestK8sActiveSessionTimeoutDoesNotPoisonClientAndSurfacesPodFailure(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "none"))
+	var slowCalls int32
+	k8sSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/pods"):
+			_, _ = w.Write([]byte(`{"items":[
+				{"metadata":{"name":"fast-api-1"},"spec":{"containers":[{"name":"app"}]},"status":{"phase":"Running","containerStatuses":[{"ready":true}]}},
+				{"metadata":{"name":"slow-api-1"},"spec":{"containers":[{"name":"app"}]},"status":{"phase":"Running","containerStatuses":[{"ready":true}]}}
+			]}`))
+		case strings.Contains(r.URL.Path, "/pods/fast-api-1/log"):
+			_, _ = w.Write([]byte("2026-12-23T02:29:00Z unrelated log\n"))
+		case strings.Contains(r.URL.Path, "/pods/slow-api-1/log"):
+			atomic.AddInt32(&slowCalls, 1)
+			time.Sleep(250 * time.Millisecond)
+			_, _ = w.Write([]byte("2026-12-23T02:29:00Z too late\n"))
+		case strings.HasSuffix(r.URL.Path, "/deployments"):
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer k8sSrv.Close()
+
+	hdxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v2/sources" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"s1","name":"empty-src","kind":"log"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[],"rows":0}`))
+	}))
+	defer hdxSrv.Close()
+
+	ch := NewChain(config.EnvProfile{
+		Name:          "staging",
+		K8SServer:     k8sSrv.URL,
+		K8SToken:      "tok",
+		K8SNamespace:  "staging",
+		HyperDXURL:    hdxSrv.URL,
+		HyperDXAPIKey: "pat",
+	})
+	ch.K8s.http.Timeout = 100 * time.Millisecond
+
+	targets := []probe.K8sTarget{{Deployment: "fast-api", Container: "app"}, {Deployment: "slow-api", Container: "app"}}
+	_, _, err := ch.FetchTargetedLogs(context.Background(), "staging", targets, "trace-xyz", 60, 2000, false)
+	if err == nil || !strings.Contains(err.Error(), "slow-api-1") {
+		t.Fatalf("expected error naming slow-api-1 (not masked by fast-api-1 or empty HyperDX), got %v", err)
+	}
+	if got := atomic.LoadInt32(&slowCalls); got != 1 {
+		t.Fatalf("expected timeout on slow-api-1 not to retry without container, got %d calls", got)
+	}
+	if _, depErr := ch.K8s.ListDeployments(context.Background(), "staging", nil, nil); depErr != nil {
+		t.Fatalf("expected active K8s session to remain usable after single pod log timeout, got %v", depErr)
 	}
 }

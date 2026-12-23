@@ -429,6 +429,7 @@ func (c *K8sClient) FetchWorkspaceLogs(ctx context.Context, ns string, targets [
 
 	var mu sync.Mutex
 	var all []probe.LogEntry
+	var failedPods []string
 	var okPods int
 	var lastErr error
 	g, gctx := errgroup.WithContext(ctx)
@@ -436,7 +437,7 @@ func (c *K8sClient) FetchWorkspaceLogs(ctx context.Context, ns string, targets [
 
 	fetchWithFallback := func(podName, ctr string, sinceSec, tail int, prev bool) {
 		entries, lErr := c.FetchPodLogs(gctx, targetNS, podName, ctr, sinceSec, tail, grep, prev)
-		if lErr != nil && ctr != "" && gctx.Err() == nil {
+		if lErr != nil && ctr != "" && gctx.Err() == nil && (strings.Contains(lErr.Error(), "HTTP 400") || strings.Contains(lErr.Error(), "HTTP 404")) {
 			entries, lErr = c.FetchPodLogs(gctx, targetNS, podName, "", sinceSec, tail, grep, prev)
 		}
 		mu.Lock()
@@ -445,6 +446,7 @@ func (c *K8sClient) FetchWorkspaceLogs(ctx context.Context, ns string, targets [
 			all = append(all, entries...)
 		} else {
 			lastErr = lErr
+			failedPods = append(failedPods, podName)
 		}
 		mu.Unlock()
 	}
@@ -474,6 +476,10 @@ func (c *K8sClient) FetchWorkspaceLogs(ctx context.Context, ns string, targets [
 	_ = g.Wait()
 	if okPods == 0 && lastErr != nil {
 		return nil, lastErr
+	}
+	if len(all) == 0 && len(failedPods) > 0 && lastErr != nil {
+		slices.Sort(failedPods)
+		return nil, fmt.Errorf("pod log fetch failed for %s (%d/%d pod(s)): %w", strings.Join(failedPods[:min(len(failedPods), 3)], ", "), len(failedPods), len(pods), lastErr)
 	}
 	return all, nil
 }

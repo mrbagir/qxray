@@ -23,6 +23,7 @@ type HyperDXClient struct {
 	mu            sync.Mutex
 	resolvedBase  string
 	sourceID      string
+	sourceName    string
 	lastPingEmpty bool
 }
 
@@ -38,6 +39,12 @@ func (c *HyperDXClient) LastPingEmpty() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.lastPingEmpty
+}
+
+func (c *HyperDXClient) LastSourceName() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return cmp.Or(c.sourceName, strings.TrimSpace(c.profile.HyperDXTable), strings.TrimSpace(c.profile.HyperDXSourceID))
 }
 
 func (c *HyperDXClient) Ping(ctx context.Context) error {
@@ -219,36 +226,55 @@ func (c *HyperDXClient) resolveHyperDXEndpoint(ctx context.Context) (string, str
 		if err := json.Unmarshal(raw, &parsed); err != nil {
 			return "", "", err
 		}
-		picked := pickHyperDXSource(parsed.Data, c.profile.HyperDXSourceID, c.profile.HyperDXTable)
-		if picked == "" {
+		pickedID, pickedName := pickHyperDXSource(parsed.Data, c.profile.HyperDXSourceID, c.profile.HyperDXTable)
+		if pickedID == "" {
 			return "", "", fmt.Errorf("hyperdx returned no usable log sources")
 		}
 		c.mu.Lock()
-		c.resolvedBase, c.sourceID = base, picked
+		c.resolvedBase, c.sourceID, c.sourceName = base, pickedID, pickedName
 		c.mu.Unlock()
-		return baseURL + base + "/search", picked, nil
+		return baseURL + base + "/search", pickedID, nil
 	}
 	return "", "", fmt.Errorf("hyperdx sources endpoint not found (tried %s)", strings.Join(candidates, ", "))
 }
 
-func pickHyperDXSource(sources []hyperdxSource, explicitID, targetTable string) string {
-	if explicitID != "" {
-		return explicitID
+func pickHyperDXSource(sources []hyperdxSource, explicitID, targetTable string) (string, string) {
+	labelOf := func(s hyperdxSource) string {
+		if name := strings.TrimSpace(s.Name); name != "" {
+			return name
+		}
+		if s.From.DatabaseName != "" && s.From.TableName != "" {
+			return s.From.DatabaseName + "." + s.From.TableName
+		}
+		return s.ID
 	}
-	var logFallback, anyFallback string
+	if explicitID != "" {
+		for _, s := range sources {
+			if s.ID == explicitID {
+				return explicitID, labelOf(s)
+			}
+		}
+		return explicitID, explicitID
+	}
+	var logID, logName, anyID, anyName string
 	for _, s := range sources {
 		if s.Disabled {
 			continue
 		}
 		if targetTable != "" && strings.EqualFold(s.From.DatabaseName+"."+s.From.TableName, targetTable) {
-			return s.ID
+			return s.ID, labelOf(s)
 		}
-		if logFallback == "" && strings.EqualFold(s.Kind, "log") {
-			logFallback = s.ID
+		if logID == "" && strings.EqualFold(s.Kind, "log") {
+			logID, logName = s.ID, labelOf(s)
 		}
-		anyFallback = cmp.Or(anyFallback, s.ID)
+		if anyID == "" {
+			anyID, anyName = s.ID, labelOf(s)
+		}
 	}
-	return cmp.Or(logFallback, anyFallback)
+	if logID != "" {
+		return logID, logName
+	}
+	return anyID, anyName
 }
 
 func (c *HyperDXClient) queryHyperDX(ctx context.Context, ns, textQuery string, apps []string, minutes, limit int, errorsOnly bool) ([]probe.LogEntry, error) {

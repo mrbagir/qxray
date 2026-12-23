@@ -144,9 +144,13 @@ func RenderText(rep *probe.Report) string {
 	if len(rep.Timeline) > 0 {
 		b.WriteString("\nTIMELINE:\n")
 		shown := rep.Timeline[:min(len(rep.Timeline), 15)]
-		perLine := adaptiveCharBudget(len(shown), textLogTotalBudget, textLogMinPerEntry, textLogMaxPerEntry)
-		for _, ev := range shown {
-			fmt.Fprintf(&b, "  %s [%s] %s\n", ev.Timestamp, ev.Source, truncateText(ev.Event, perLine))
+		lengths := make([]int, len(shown))
+		for i, ev := range shown {
+			lengths[i] = len(ev.Event)
+		}
+		budgets := waterFillBudgets(lengths, textLogTotalBudget, textLogMinPerEntry, textLogMaxPerEntry)
+		for i, ev := range shown {
+			fmt.Fprintf(&b, "  %s [%s] %s\n", ev.Timestamp, ev.Source, truncateText(ev.Event, budgets[i]))
 		}
 	}
 	if len(rep.ProvidersUsed) == 0 {
@@ -367,13 +371,35 @@ const (
 	textLogMaxPerEntry = 2000
 )
 
-// adaptiveCharBudget divides a total output budget evenly across count log entries,
-// clamped to [minPer, maxPer] so small log sets retain full payloads while large sets stay bounded.
-func adaptiveCharBudget(count, totalBudget, minPer, maxPer int) int {
-	if count <= 0 {
-		return maxPer
+// waterFillBudgets allocates totalBudget across entries so short lines only consume
+// their actual length and unused characters flow to longer lines, clamped to [minPer, maxPer].
+func waterFillBudgets(lengths []int, totalBudget, minPer, maxPer int) []int {
+	n := len(lengths)
+	if n == 0 {
+		return nil
 	}
-	return min(max(totalBudget/count, minPer), maxPer)
+	idx := make([]int, n)
+	for i := range idx {
+		idx[i] = i
+	}
+	slices.SortFunc(idx, func(a, b int) int { return cmp.Compare(lengths[a], lengths[b]) })
+
+	out := make([]int, n)
+	remaining := totalBudget
+	for pos, orig := range idx {
+		left := n - pos
+		share := min(max(remaining/left, minPer), maxPer)
+		if lengths[orig] <= share {
+			out[orig] = lengths[orig]
+			remaining = max(remaining-lengths[orig], 0)
+		} else {
+			for _, rest := range idx[pos:] {
+				out[rest] = share
+			}
+			break
+		}
+	}
+	return out
 }
 
 func truncateText(s string, maxChars int) string {
@@ -397,11 +423,15 @@ func compactMatchedLogs(items []probe.LogEntry) []probe.LogEntry {
 		}
 		out = append(out, l)
 	}
-	budget := adaptiveCharBudget(len(out), aiLogTotalBudget, aiLogMinPerEntry, aiLogMaxPerEntry)
+	lengths := make([]int, len(out))
+	for i, l := range out {
+		lengths[i] = max(len(l.Message), len(l.Raw))
+	}
+	budgets := waterFillBudgets(lengths, aiLogTotalBudget, aiLogMinPerEntry, aiLogMaxPerEntry)
 	for i := range out {
-		out[i].Message = truncateText(out[i].Message, budget)
+		out[i].Message = truncateText(out[i].Message, budgets[i])
 		if out[i].Raw != "" {
-			out[i].Raw = truncateText(out[i].Raw, budget)
+			out[i].Raw = truncateText(out[i].Raw, budgets[i])
 		}
 	}
 	return out
@@ -433,9 +463,13 @@ func compactTimeline(items []probe.TimelineEvent) []probe.TimelineEvent {
 			break
 		}
 	}
-	budget := adaptiveCharBudget(len(out), aiLogTotalBudget, aiLogMinPerEntry, aiLogMaxPerEntry)
+	lengths := make([]int, len(out))
+	for i, ev := range out {
+		lengths[i] = len(ev.Event)
+	}
+	budgets := waterFillBudgets(lengths, aiLogTotalBudget, aiLogMinPerEntry, aiLogMaxPerEntry)
 	for i := range out {
-		out[i].Event = truncateText(out[i].Event, budget)
+		out[i].Event = truncateText(out[i].Event, budgets[i])
 	}
 	return out
 }

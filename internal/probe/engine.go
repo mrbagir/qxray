@@ -191,12 +191,14 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint, appFilter st
 		appendStage(nil, rep, st, nil, gap)
 	} else {
 		appSet := make(map[string]struct{})
+		matchedAppSet := make(map[string]struct{})
 		for _, a := range explicitApps {
 			appSet[a] = struct{}{}
 		}
 		for _, l := range logs {
 			if app := cmp.Or(strings.TrimSpace(l.App), strings.TrimSpace(l.Pod)); app != "" {
 				appSet[app] = struct{}{}
+				matchedAppSet[app] = struct{}{}
 			}
 			if rep.Context.ID == "" {
 				if m := entityIDExtractRe.FindStringSubmatch(l.Message + " " + l.Raw); len(m) > 1 {
@@ -244,7 +246,7 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint, appFilter st
 			Name:       "0. Trace Logs",
 			Status:     status,
 			Provider:   prov,
-			Summary:    fmt.Sprintf("%d log entries across %d app(s); extracted id=%q", len(logs), len(rep.Context.Apps), rep.Context.ID),
+			Summary:    fmt.Sprintf("%d log entries across %d app(s); extracted id=%q", len(logs), len(matchedAppSet), rep.Context.ID),
 			DurationMs: traceDur.Milliseconds(),
 			Data:       stageData,
 		}, nil, gap)

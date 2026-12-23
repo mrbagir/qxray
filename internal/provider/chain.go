@@ -158,11 +158,14 @@ func (c *Chain) CheckK8s(ctx context.Context, ns string, nameFilters []string, r
 // FetchTargetedLogs prioritizes live Kubernetes pod logs for workspace/app-specific searches,
 // falling back to configured broad log aggregators if K8s is unavailable.
 func (c *Chain) FetchTargetedLogs(ctx context.Context, ns string, targets []probe.K8sTarget, grep string, minutes, tailPerPod int, previous bool) ([]probe.LogEntry, string, error) {
+	var k8sErr error
 	if c.K8s.Configured() && len(targets) > 0 {
-		if entries, err := c.K8s.FetchWorkspaceLogs(ctx, ns, targets, minutes, tailPerPod, grep, previous); err == nil {
+		entries, err := c.K8s.FetchWorkspaceLogs(ctx, ns, targets, minutes, tailPerPod, grep, previous)
+		if err == nil {
 			c.recordUsed("direct:k8s-logs")
 			return entries, "direct:k8s-logs", nil
 		}
+		k8sErr = err
 	}
 	apps := make([]string, 0, len(targets))
 	for _, t := range targets {
@@ -170,12 +173,20 @@ func (c *Chain) FetchTargetedLogs(ctx context.Context, ns string, targets []prob
 			apps = append(apps, t.Deployment)
 		}
 	}
-	return c.BroadLogSearch(ctx, ns, grep, apps, minutes, 100)
+	entries, prov, err := c.broadLogSearch(ctx, ns, grep, apps, minutes, 100, k8sErr == nil)
+	if err == nil && len(entries) == 0 && k8sErr != nil {
+		return nil, "", k8sErr
+	}
+	return entries, prov, err
 }
 
 // BroadLogSearch queries configured log aggregators (Loki, HyperDX/ClickHouse, Kibana/Elasticsearch,
 // and K8s pod logs as fallback), honoring optional QXRAY_LOG_PROVIDER preference.
 func (c *Chain) BroadLogSearch(ctx context.Context, ns, textQuery string, apps []string, minutes, limit int) ([]probe.LogEntry, string, error) {
+	return c.broadLogSearch(ctx, ns, textQuery, apps, minutes, limit, true)
+}
+
+func (c *Chain) broadLogSearch(ctx context.Context, ns, textQuery string, apps []string, minutes, limit int, allowK8sFallback bool) ([]probe.LogEntry, string, error) {
 	order := []string{"loki", "hyperdx", "kibana", "k8s"}
 	if pref := c.Profile.PreferredLogSource; pref != "" {
 		if pref == "elastic" || pref == "elasticsearch" {
@@ -246,7 +257,7 @@ func (c *Chain) BroadLogSearch(ctx context.Context, ns, textQuery string, apps [
 			tried = append(tried, "kibana/elastic: "+err.Error())
 
 		case "k8s":
-			if !c.K8s.Configured() {
+			if !allowK8sFallback || !c.K8s.Configured() {
 				continue
 			}
 			// Avoid pulling an arbitrary 5-pod sample when an external aggregator already responded with 0 matches and no apps were specified.
@@ -351,11 +362,22 @@ func (c *Chain) Doctor(ctx context.Context) []probe.DoctorCheck {
 				if route := c.K8s.ActiveRoute(); route != "" {
 					detail = "ok (" + route + ")"
 				}
-			} else if t.name == "hyperdx:logs" && c.HyperDX.LastPingEmpty() {
-				if ns := strings.TrimSpace(c.Profile.K8SNamespace); ns != "" {
-					detail = fmt.Sprintf("ok (0 logs in last 60m for ns %s)", ns)
-				} else {
-					detail = "ok (0 logs in last 60m)"
+			} else if t.name == "hyperdx:logs" {
+				src := c.HyperDX.LastSourceName()
+				if c.HyperDX.LastPingEmpty() {
+					ns := strings.TrimSpace(c.Profile.K8SNamespace)
+					switch {
+					case ns != "" && src != "":
+						detail = fmt.Sprintf("ok (0 logs in last 60m for ns %s, source=%q)", ns, src)
+					case ns != "":
+						detail = fmt.Sprintf("ok (0 logs in last 60m for ns %s)", ns)
+					case src != "":
+						detail = fmt.Sprintf("ok (0 logs in last 60m, source=%q)", src)
+					default:
+						detail = "ok (0 logs in last 60m)"
+					}
+				} else if src != "" {
+					detail = fmt.Sprintf("ok (source=%q)", src)
 				}
 			}
 			checks[i] = probe.DoctorCheck{
