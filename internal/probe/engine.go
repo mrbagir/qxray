@@ -3,6 +3,7 @@ package probe
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"regexp"
@@ -185,7 +186,9 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint, appFilter st
 		logs, prov, err = e.backend.BroadLogSearch(ctx, targetNS, traceID, targetApps, lastMinutes, 80)
 	}
 	traceDur := time.Since(start)
-	if err != nil {
+	var partialTraceErr *PartialLogError
+	isPartialTrace := errors.As(err, &partialTraceErr)
+	if err != nil && !isPartialTrace {
 		st, gap := failStage("0. Trace Logs", StageKindLogs, SeverityWarn, "Failed to trace identifier in logs: "+err.Error(), traceDur,
 			"log.trace", GapUnreachable, "Configure LOKI_URL, KIBANA_URL/ELASTIC_URL, HYPERDX_URL+HYPERDX_API_KEY, or Kubernetes access in .env and run 'qxray doctor'.")
 		appendStage(nil, rep, st, nil, gap)
@@ -217,7 +220,10 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint, appFilter st
 			"sample_logs":  selected,
 			"matched_rows": len(logs),
 		}
-		if len(logs) == 0 {
+		if isPartialTrace {
+			status = SeverityWarn
+			gap = &Gap{Probe: "log.trace", Reason: GapPartialLogFetch, Hint: partialTraceErr.Error()}
+		} else if len(logs) == 0 {
 			status = SeverityWarn
 			if len(explicitApps) > 0 && caps.K8s {
 				pods, noPods := e.inspectTargetPods(ctx, targetNS, targets)
@@ -357,7 +363,9 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 			logs, prov, err = e.backend.BroadLogSearch(gctx, targetNS, grepStr, nil, lastMinutes, broadLimit)
 		}
 
-		if err != nil {
+		var partialRecentErr *PartialLogError
+		isPartialRecent := errors.As(err, &partialRecentErr)
+		if err != nil && !isPartialRecent {
 			st, gap := failStage("1. Recent Logs", StageKindLogs, SeverityWarn, "Failed to fetch recent logs: "+err.Error(), time.Since(stStart),
 				"recent.logs", GapUnreachable, "Configure LOKI_URL, KIBANA_URL/ELASTIC_URL, HYPERDX_URL+HYPERDX_API_KEY, or Kubernetes access in .env and run 'qxray doctor'.")
 			appendStage(&mu, rep, st, nil, gap)
@@ -377,6 +385,10 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 			"clusters":            clusters,
 			"extracted_ids":       ids,
 			"extracted_trace_ids": traces,
+		}
+		if isPartialRecent {
+			st = SeverityWarn
+			gap = &Gap{Probe: "recent.logs", Reason: GapPartialLogFetch, Hint: partialRecentErr.Error()}
 		}
 		if len(matched) > 0 {
 			st = SeverityWarn
@@ -556,11 +568,19 @@ func (e *Engine) runParallelStages(ctx context.Context, rep *Report, ws *Workspa
 			corrPattern := buildCorrelationGrep(rep.Context)
 			if rep.Mode == "check" && corrPattern != "" {
 				if len(targets) > 0 {
-					pass1Ctx, pass1Cancel := context.WithTimeout(gctx, 8*time.Second)
+					pass1Ctx, pass1Cancel := stageBudget(gctx, 13*time.Second, 2*time.Second)
 					entries, prov, lErr := e.backend.FetchTargetedLogs(pass1Ctx, targetNS, targets, corrPattern, 60, 500, previous)
 					pass1Cancel()
+					var partialErr *PartialLogError
 					if lErr == nil {
 						logEntries = entries
+					} else if errors.As(lErr, &partialErr) {
+						logEntries = entries
+						logGap = &Gap{
+							Probe:  "k8s.logs",
+							Reason: GapPartialLogFetch,
+							Hint:   partialErr.Error(),
+						}
 					} else {
 						logGap = &Gap{
 							Probe:  "k8s.logs",
@@ -570,8 +590,8 @@ func (e *Engine) runParallelStages(ctx context.Context, rep *Report, ws *Workspa
 					}
 					if len(logEntries) == 0 && lErr == nil && prov == "direct:k8s-logs" {
 						deadline, hasDeadline := gctx.Deadline()
-						if !hasDeadline || time.Until(deadline) > 4*time.Second {
-							pass2Ctx, pass2Cancel := context.WithTimeout(gctx, 4*time.Second)
+						if !hasDeadline || time.Until(deadline) >= 8*time.Second {
+							pass2Ctx, pass2Cancel := stageBudget(gctx, 8*time.Second, 2*time.Second)
 							if entries, _, lErr := e.backend.FetchTargetedLogs(pass2Ctx, targetNS, targets, "", 60, 150, previous); lErr == nil {
 								logEntries = e.filterAlertOrRuleLogs(entries)
 								logLimit = 8
@@ -580,15 +600,22 @@ func (e *Engine) runParallelStages(ctx context.Context, rep *Report, ws *Workspa
 						}
 					}
 				} else if caps.Logs {
-					broadCtx, broadCancel := context.WithTimeout(gctx, 8*time.Second)
-					if entries, prov, lErr := e.backend.BroadLogSearch(broadCtx, targetNS, corrPattern, deployFilters, 180, 40); lErr == nil {
+					broadCtx, broadCancel := stageBudget(gctx, 12*time.Second, 2*time.Second)
+					entries, prov, lErr := e.backend.BroadLogSearch(broadCtx, targetNS, corrPattern, deployFilters, 180, 40)
+					broadCancel()
+					if lErr == nil {
 						logEntries = entries
 						if !runK8sHealth && prov != "" {
 							st.Provider = prov
 							st.Summary = fmt.Sprintf("%d correlated log entries", len(entries))
 						}
+					} else {
+						logGap = &Gap{
+							Probe:  "logs.broad",
+							Reason: GapLogFetchError,
+							Hint:   fmt.Sprintf("Broad log search incomplete (%v); check log providers with 'qxray doctor --env %s'.", lErr, e.backend.EnvName()),
+						}
 					}
-					broadCancel()
 				}
 			}
 			st.DurationMs = time.Since(stStart).Milliseconds()
@@ -894,4 +921,17 @@ func widenWindowAdvice(lastMinutes int) string {
 	default:
 		return "already searched >=7d; verify --env or run 'qxray doctor'"
 	}
+}
+
+// stageBudget allocates up to maxDur while leaving reserve headroom before parent's deadline so
+// inner provider streaming timeouts (e.g. 12s K8s log reads) are not prematurely clipped.
+func stageBudget(parent context.Context, maxDur, reserve time.Duration) (context.Context, context.CancelFunc) {
+	budget := maxDur
+	if deadline, ok := parent.Deadline(); ok {
+		rem := time.Until(deadline) - reserve
+		if rem > 0 && rem < budget {
+			budget = rem
+		}
+	}
+	return context.WithTimeout(parent, budget)
 }

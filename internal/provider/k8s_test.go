@@ -861,3 +861,120 @@ func TestK8sLogReadTimeoutSeparateFromMetadataAndResponseHeaders(t *testing.T) {
 		}
 	})
 }
+
+func TestHyperDXErrorsOnlyAndClickHouseErrorPropagation(t *testing.T) {
+	t.Run("text_query_omits_json_message_filter", func(t *testing.T) {
+		where := buildHyperDXWhere("staging", "4f8fe084", []string{"pay-api"}, false)
+		if strings.Contains(where, "JSONExtractString(log, 'message')") {
+			t.Fatalf("expected non-JSON logs allowed during text search, got: %s", where)
+		}
+		if !strings.Contains(where, "log ILIKE '%4f8fe084%'") {
+			t.Fatalf("expected ILIKE filter, got: %s", where)
+		}
+	})
+
+	t.Run("clickhouse_failure_not_masked_as_not_configured", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("upstream clickhouse down"))
+		}))
+		defer srv.Close()
+		c := NewHyperDXClient(config.EnvProfile{ClickHouseURL: srv.URL})
+		_, _, err := c.Query(context.Background(), "staging", "trace-123", nil, 30, 50)
+		if err == nil || strings.Contains(err.Error(), "not configured") || !strings.Contains(err.Error(), "502") {
+			t.Fatalf("expected original clickhouse HTTP 502 error, got: %v", err)
+		}
+	})
+}
+
+func TestK8sWorkspaceLogsRoundRobinSortPreviousAndPartialFailures(t *testing.T) {
+	t.Run("round_robin_excludes_succeeded_and_prevents_long_name_starvation", func(t *testing.T) {
+		var pods []probe.K8sPodInfo
+		pods = append(pods, probe.K8sPodInfo{Name: "svc-a-cron-done", Phase: "Succeeded", Ready: false})
+		for i := range 8 {
+			pods = append(pods, probe.K8sPodInfo{Name: "svc-a-" + string(rune('1'+i)), Phase: "Running", Ready: true})
+		}
+		pods = append(pods, probe.K8sPodInfo{Name: "svc-very-long-payment-worker-1", Phase: "Running", Ready: true})
+		targets := []probe.K8sTarget{{Deployment: "svc-a"}, {Deployment: "svc-very-long-payment-worker"}}
+		selected := selectPodsRoundRobin(pods, targets, 8)
+		if len(selected) != 8 {
+			t.Fatalf("expected 8 selected pods, got %d", len(selected))
+		}
+		hasLong, hasSucceeded := false, false
+		for _, p := range selected {
+			if p.Name == "svc-very-long-payment-worker-1" {
+				hasLong = true
+			}
+			if p.Phase == "Succeeded" {
+				hasSucceeded = true
+			}
+		}
+		if !hasLong || hasSucceeded {
+			t.Fatalf("expected long-named target included and Succeeded excluded, got %+v", selected)
+		}
+	})
+
+	t.Run("sorts_multipod_asc_ignores_optional_previous_400_and_reports_partial_timeout", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/api/v1/namespaces/staging/pods":
+				_, _ = w.Write([]byte(`{"items":[
+					{"metadata":{"name":"svc-fast-1"},"status":{"phase":"Running","containerStatuses":[{"name":"app","ready":true,"restartCount":2}]}},
+					{"metadata":{"name":"svc-older-2"},"status":{"phase":"Running","containerStatuses":[{"name":"app","ready":true,"restartCount":0}]}},
+					{"metadata":{"name":"svc-timeout-3"},"status":{"phase":"Running","containerStatuses":[{"name":"app","ready":true,"restartCount":0}]}}
+				]}`))
+			case strings.Contains(r.URL.Path, "svc-fast-1/log"):
+				if r.URL.Query().Get("previous") == "true" {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte("previous terminated container not found"))
+					return
+				}
+				_, _ = w.Write([]byte("2026-12-23T01:02:00Z newer line from fast pod\n"))
+			case strings.Contains(r.URL.Path, "svc-older-2/log"):
+				time.Sleep(40 * time.Millisecond)
+				_, _ = w.Write([]byte("2026-12-23T01:01:00Z older line from slower pod\n"))
+			case strings.Contains(r.URL.Path, "svc-timeout-3/log"):
+				w.WriteHeader(http.StatusGatewayTimeout)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		c := NewK8sClient(config.EnvProfile{K8SServer: srv.URL, K8SToken: "tok", K8SNamespace: "staging"})
+		entries, err := c.FetchWorkspaceLogs(context.Background(), "staging", []probe.K8sTarget{{Deployment: "svc-"}}, 60, 100, "", false)
+		var partial *probe.PartialLogError
+		if !errors.As(err, &partial) {
+			t.Fatalf("expected PartialLogError when 1 pod fails and 2 succeed, got err=%v", err)
+		}
+		if len(partial.FailedPods) != 1 || partial.FailedPods[0] != "svc-timeout-3" {
+			t.Fatalf("expected only svc-timeout-3 in FailedPods (ignoring optional previous 400), got %+v", partial.FailedPods)
+		}
+		if len(entries) != 2 || entries[0].Pod != "svc-older-2" || entries[1].Pod != "svc-fast-1" {
+			t.Fatalf("expected multi-pod logs sorted chronologically ASC, got %+v", entries)
+		}
+	})
+
+	t.Run("cold_cached_session_not_cleared_on_log_timeout", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(150 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		cfgDir := t.TempDir()
+		c := NewK8sClient(config.EnvProfile{ConfigDir: cfgDir, Name: "staging", K8SServer: srv.URL, K8SToken: "cached-tok", K8SNamespace: "staging"})
+		c.logTimeout = 40 * time.Millisecond
+		c.saveCachedSession(k8sSessionEntry{Mode: "native", Account: "default", Token: "cached-tok", SavedAt: time.Now()})
+		_, handled, err := c.tryCachedSession(context.Background(), "/api/v1/namespaces/staging/pods/p1/log", c.loadCachedSession())
+		if !handled || err == nil {
+			t.Fatalf("expected log timeout handled directly with error, handled=%v err=%v", handled, err)
+		}
+		if c.loadCachedSession() == nil {
+			t.Fatal("expected cached session preserved on non-auth /log timeout")
+		}
+		if c.failedTokens["cached-tok"] {
+			t.Fatal("expected token not poisoned on non-auth /log timeout")
+		}
+	})
+}

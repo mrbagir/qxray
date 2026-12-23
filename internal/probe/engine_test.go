@@ -31,6 +31,8 @@ type fakeBackend struct {
 	rundeckCalls   int
 	queryHandler   func(dbAlias, sqlText string, args ...any) (*QueryResult, error)
 	logs           []LogEntry
+	targetedLogErr error
+	broadLogErr    error
 	queues         []RabbitQueueInfo
 	deploys        []K8sDeployInfo
 	pods           []K8sPodInfo
@@ -124,7 +126,7 @@ func (f *fakeBackend) FetchTargetedLogs(_ context.Context, _ string, targets []K
 	f.lastPrevious = previous
 	f.mu.Unlock()
 	f.record("direct:k8s-logs")
-	return f.logs, "direct:k8s-logs", nil
+	return f.logs, "direct:k8s-logs", f.targetedLogErr
 }
 func (f *fakeBackend) BroadLogSearch(_ context.Context, _, textQuery string, _ []string, _, limit int) ([]LogEntry, string, error) {
 	f.mu.Lock()
@@ -132,6 +134,9 @@ func (f *fakeBackend) BroadLogSearch(_ context.Context, _, textQuery string, _ [
 	f.lastBroadQuery = textQuery
 	f.lastBroadLimit = limit
 	f.mu.Unlock()
+	if f.broadLogErr != nil {
+		return nil, "", f.broadLogErr
+	}
 	f.record("loki:logs")
 	return f.logs, "loki:logs", nil
 }
@@ -1251,6 +1256,42 @@ func TestTypedContractsAndPartialDBErrors(t *testing.T) {
 		// Partial outage in Stage 2 (1 alias succeeded, 1 alias unreachable) must emit GapUnreachable!
 		if !slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Probe == "workspace.orders" && g.Reason == GapUnreachable }) {
 			t.Fatalf("expected workspace.orders unreachable gap even when another DB alias returned rows, got gaps=%+v", rep.Gaps)
+		}
+	})
+
+	t.Run("stage6_broad_log_error_emits_log_fetch_error_gap", func(t *testing.T) {
+		reg, _ := LoadRegistry("", "")
+		fb := &fakeBackend{
+			env:         "staging",
+			ns:          "staging",
+			caps:        Capabilities{Logs: true},
+			broadLogErr: errors.New("hyperdx timeout"),
+		}
+		rep := NewEngine(fb, reg).Investigate(context.Background(), "4f8fe084", "", false, StageFilter{})
+		if !slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Probe == "logs.broad" && g.Reason == GapLogFetchError }) {
+			t.Fatalf("expected logs.broad log_fetch_error gap, got gaps=%+v", rep.Gaps)
+		}
+	})
+
+	t.Run("partial_log_error_preserves_entries_and_emits_gap", func(t *testing.T) {
+		reg, _ := LoadRegistry("", "")
+		fb := &fakeBackend{
+			env:  "staging",
+			ns:   "staging",
+			caps: Capabilities{K8s: true, Logs: true},
+			logs: []LogEntry{{Timestamp: "2026-12-23T02:00:00Z", App: "pay-api", Pod: "pay-api-1", Level: "ERROR", Message: "boom"}},
+			targetedLogErr: &PartialLogError{
+				FailedPods: []string{"pay-api-2"},
+				TotalPods:  2,
+				Err:        errors.New("context deadline exceeded"),
+			},
+		}
+		rep := NewEngine(fb, reg).Trace(context.Background(), "trc-partial", "", "pay-api", 60)
+		if len(rep.Timeline) != 1 {
+			t.Fatalf("expected collected logs preserved on partial failure, got timeline=%+v", rep.Timeline)
+		}
+		if !slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Probe == "log.trace" && g.Reason == GapPartialLogFetch }) {
+			t.Fatalf("expected partial_log_fetch gap, got gaps=%+v", rep.Gaps)
 		}
 	})
 }

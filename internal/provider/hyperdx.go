@@ -73,26 +73,30 @@ func (c *HyperDXClient) Ping(ctx context.Context) error {
 
 // Query searches logs using Direct ClickHouse (if configured) or HyperDX Personal API access key.
 func (c *HyperDXClient) Query(ctx context.Context, ns, textQuery string, apps []string, minutes, limit int) ([]probe.LogEntry, string, error) {
+	errorsOnly := strings.TrimSpace(textQuery) == ""
+	var chErr error
 	if c.profile.ClickHouseURL != "" {
-		if entries, err := c.queryClickHouse(ctx, ns, textQuery, apps, minutes, limit, true); err == nil {
+		entries, err := c.queryClickHouse(ctx, ns, textQuery, apps, minutes, limit, errorsOnly)
+		if err == nil {
 			return entries, "hyperdx:clickhouse", nil
 		}
+		chErr = err
 	}
 	if c.profile.HyperDXURL != "" && c.profile.HyperDXAPIKey != "" {
-		entries, err := c.queryHyperDX(ctx, ns, textQuery, apps, minutes, limit, true)
+		entries, err := c.queryHyperDX(ctx, ns, textQuery, apps, minutes, limit, errorsOnly)
 		if err != nil {
 			return nil, "", err
 		}
 		return entries, "hyperdx:api", nil
+	}
+	if chErr != nil {
+		return nil, "", chErr
 	}
 	return nil, "", fmt.Errorf("hyperdx not configured")
 }
 
 func buildHyperDXWhere(ns, textQuery string, apps []string, errorsOnly bool) string {
 	var parts []string
-	if errorsOnly {
-		parts = append(parts, "JSONExtractString(log, 'message') <> ''")
-	}
 	if n := strings.TrimSpace(ns); n != "" {
 		parts = append(parts, fmt.Sprintf("namespace = '%s'", probe.EscapeSQLStr(n)))
 	}

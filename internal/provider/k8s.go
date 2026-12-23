@@ -404,11 +404,9 @@ func formatPodAge(rfc3339 string) string {
 func (c *K8sClient) FetchWorkspaceLogs(ctx context.Context, ns string, targets []probe.K8sTarget, minutes, tailPerPod int, grep string, forcePrevious bool) ([]probe.LogEntry, error) {
 	targetNS := c.resolveNS(ns)
 	names := make([]string, 0, len(targets))
-	targetByDeploy := make(map[string]probe.K8sTarget, len(targets))
 	for _, t := range targets {
 		if t.Deployment != "" {
 			names = append(names, t.Deployment)
-			targetByDeploy[strings.ToLower(t.Deployment)] = t
 		}
 	}
 
@@ -416,16 +414,10 @@ func (c *K8sClient) FetchWorkspaceLogs(ctx context.Context, ns string, targets [
 	if err != nil || len(pods) == 0 {
 		return nil, err
 	}
-	slices.SortStableFunc(pods, func(a, b probe.K8sPodInfo) int {
-		if a.Ready != b.Ready {
-			if a.Ready {
-				return -1
-			}
-			return 1
-		}
-		return cmp.Compare(len(a.Name), len(b.Name))
-	})
-	pods = pods[:min(len(pods), 8)]
+	pods = selectPodsRoundRobin(pods, targets, 8)
+	if len(pods) == 0 {
+		return nil, nil
+	}
 
 	var mu sync.Mutex
 	var all []probe.LogEntry
@@ -435,10 +427,13 @@ func (c *K8sClient) FetchWorkspaceLogs(ctx context.Context, ns string, targets [
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(4)
 
-	fetchWithFallback := func(podName, ctr string, sinceSec, tail int, prev bool) {
+	fetchWithFallback := func(podName, ctr string, sinceSec, tail int, prev, optionalPrev bool) {
 		entries, lErr := c.FetchPodLogs(gctx, targetNS, podName, ctr, sinceSec, tail, grep, prev)
 		if lErr != nil && ctr != "" && gctx.Err() == nil && (strings.Contains(lErr.Error(), "HTTP 400") || strings.Contains(lErr.Error(), "HTTP 404")) {
 			entries, lErr = c.FetchPodLogs(gctx, targetNS, podName, "", sinceSec, tail, grep, prev)
+		}
+		if lErr != nil && optionalPrev && (strings.Contains(lErr.Error(), "HTTP 400") || strings.Contains(lErr.Error(), "HTTP 404")) {
+			return
 		}
 		mu.Lock()
 		if lErr == nil {
@@ -446,42 +441,148 @@ func (c *K8sClient) FetchWorkspaceLogs(ctx context.Context, ns string, targets [
 			all = append(all, entries...)
 		} else {
 			lastErr = lErr
-			failedPods = append(failedPods, podName)
+			if !slices.Contains(failedPods, podName) {
+				failedPods = append(failedPods, podName)
+			}
 		}
 		mu.Unlock()
 	}
 
 	for _, p := range pods {
-		var matched probe.K8sTarget
-		lowerPod := strings.ToLower(p.Name)
-		for dep, t := range targetByDeploy {
-			if strings.Contains(lowerPod, dep) {
-				matched = t
-				break
-			}
-		}
+		matched := matchK8sTarget(p.Name, targets)
 		g.Go(func() error {
 			ctr := pickAppContainer(matched.Container, p.Containers)
-			fetchWithFallback(p.Name, ctr, minutes*60, tailPerPod, false)
-			if gctx.Err() == nil && (p.Restarts > 0 || forcePrevious || matched.Previous) {
+			fetchWithFallback(p.Name, ctr, minutes*60, tailPerPod, false, false)
+			explicitPrev := forcePrevious || matched.Previous
+			if gctx.Err() == nil && (p.Restarts > 0 || explicitPrev) {
 				prevTail := 80
 				if tailPerPod > 0 {
 					prevTail = min(tailPerPod, 80)
 				}
-				fetchWithFallback(p.Name, ctr, 0, prevTail, true)
+				fetchWithFallback(p.Name, ctr, 0, prevTail, true, !explicitPrev)
 			}
 			return nil
 		})
 	}
 	_ = g.Wait()
+	sortLogEntriesAsc(all)
 	if okPods == 0 && lastErr != nil {
 		return nil, lastErr
 	}
-	if len(all) == 0 && len(failedPods) > 0 && lastErr != nil {
+	if len(failedPods) > 0 && lastErr != nil {
 		slices.Sort(failedPods)
-		return nil, fmt.Errorf("pod log fetch failed for %s (%d/%d pod(s)): %w", strings.Join(failedPods[:min(len(failedPods), 3)], ", "), len(failedPods), len(pods), lastErr)
+		if len(all) == 0 {
+			return nil, fmt.Errorf("pod log fetch failed for %s (%d/%d pod(s)): %w", strings.Join(failedPods[:min(len(failedPods), 3)], ", "), len(failedPods), len(pods), lastErr)
+		}
+		return all, &probe.PartialLogError{FailedPods: failedPods, TotalPods: len(pods), Err: lastErr}
 	}
 	return all, nil
+}
+
+// matchK8sTarget deterministically selects the longest matching deployment target for a pod name.
+func matchK8sTarget(podName string, targets []probe.K8sTarget) probe.K8sTarget {
+	lowerPod := strings.ToLower(podName)
+	var best probe.K8sTarget
+	bestLen := 0
+	for _, t := range targets {
+		dep := strings.ToLower(strings.TrimSpace(t.Deployment))
+		if dep != "" && strings.Contains(lowerPod, dep) && len(dep) > bestLen {
+			best = t
+			bestLen = len(dep)
+		}
+	}
+	return best
+}
+
+// selectPodsRoundRobin excludes completed (Succeeded) pods, sorts deterministically (Ready first, then Name),
+// and distributes the pod cap evenly across requested deployment targets so long-named services are never starved.
+func selectPodsRoundRobin(pods []probe.K8sPodInfo, targets []probe.K8sTarget, capPods int) []probe.K8sPodInfo {
+	active := make([]probe.K8sPodInfo, 0, len(pods))
+	for _, p := range pods {
+		if p.Phase == "Succeeded" {
+			continue
+		}
+		active = append(active, p)
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	slices.SortStableFunc(active, func(a, b probe.K8sPodInfo) int {
+		if a.Ready != b.Ready {
+			if a.Ready {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	if len(active) <= capPods || len(targets) <= 1 {
+		return active[:min(len(active), capPods)]
+	}
+
+	buckets := make([][]probe.K8sPodInfo, len(targets)+1)
+	for _, p := range active {
+		lowerPod := strings.ToLower(p.Name)
+		bestIdx, bestLen := len(targets), 0
+		for i, t := range targets {
+			dep := strings.ToLower(strings.TrimSpace(t.Deployment))
+			if dep != "" && strings.Contains(lowerPod, dep) && len(dep) > bestLen {
+				bestIdx, bestLen = i, len(dep)
+			}
+		}
+		buckets[bestIdx] = append(buckets[bestIdx], p)
+	}
+
+	selected := make([]probe.K8sPodInfo, 0, capPods)
+	for round := 0; len(selected) < capPods; round++ {
+		added := false
+		for _, b := range buckets {
+			if round < len(b) {
+				selected = append(selected, b[round])
+				added = true
+				if len(selected) >= capPods {
+					break
+				}
+			}
+		}
+		if !added {
+			break
+		}
+	}
+	return selected
+}
+
+func sortLogEntriesAsc(entries []probe.LogEntry) {
+	if len(entries) < 2 {
+		return
+	}
+	slices.SortStableFunc(entries, func(a, b probe.LogEntry) int {
+		ta, okA := parseLogTimestamp(a.Timestamp)
+		tb, okB := parseLogTimestamp(b.Timestamp)
+		if okA && okB {
+			if ta.Before(tb) {
+				return -1
+			}
+			if ta.After(tb) {
+				return 1
+			}
+			return 0
+		}
+		return cmp.Compare(a.Timestamp, b.Timestamp)
+	})
+}
+
+func parseLogTimestamp(ts string) (time.Time, bool) {
+	s := strings.TrimSpace(ts)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05.999999999", "2006-01-02 15:04:05"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }
 
 func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container string, sinceSeconds, tailLines int, grep string, previous bool) ([]probe.LogEntry, error) {

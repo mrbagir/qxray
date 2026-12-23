@@ -428,10 +428,14 @@ func (c *K8sClient) tryCachedSession(ctx context.Context, path string, entry *k8
 			c.activateNative(entry.Account, entry.Token)
 			return raw, true, err
 		}
-		if status == 0 && ctx.Err() == nil {
-			c.nativeDead = true
-		} else {
+		if !isAuthStatus(status) && (ctx.Err() != nil || isK8sLogPath(path)) {
+			c.activateNative(entry.Account, entry.Token)
+			return nil, true, err
+		}
+		if isAuthStatus(status) {
 			c.failedTokens[entry.Token] = true
+		} else if status == 0 && ctx.Err() == nil {
+			c.nativeDead = true
 		}
 		c.clearCachedSession()
 	case "console":
@@ -447,6 +451,10 @@ func (c *K8sClient) tryCachedSession(ctx context.Context, path string, entry *k8
 		if err == nil || (status >= 400 && !isAuthStatus(status)) {
 			c.activateConsole(entry.Account, jar)
 			return raw, true, err
+		}
+		if !isAuthStatus(status) && (ctx.Err() != nil || isK8sLogPath(path)) {
+			c.activateConsole(entry.Account, jar)
+			return nil, true, err
 		}
 		c.clearCachedSession()
 	}

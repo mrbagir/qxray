@@ -198,7 +198,7 @@ func runCheck(args []string) error {
 			return eng.Trace(ctx, input, cf.workspace, "", 180)
 		})
 	}
-	return runProbeCmd("check", cf, 20*time.Second, input, report.ReportMeta{OnlyStages: only.Names()}, func(ctx context.Context, eng *probe.Engine) *probe.Report {
+	return runProbeCmd("check", cf, 25*time.Second, input, report.ReportMeta{OnlyStages: only.Names()}, func(ctx context.Context, eng *probe.Engine) *probe.Report {
 		return eng.Investigate(ctx, input, cf.workspace, cf.previous, only)
 	})
 }
@@ -253,7 +253,7 @@ func runRecent(args []string) error {
 		return err
 	}
 	meta := report.ReportMeta{HasApp: strings.TrimSpace(*app) != "", HasGrep: strings.TrimSpace(*grep) != ""}
-	return runProbeCmd("recent", cf, 20*time.Second, cmp.Or(strings.TrimSpace(*app), *grep), meta, func(ctx context.Context, eng *probe.Engine) *probe.Report {
+	return runProbeCmd("recent", cf, 25*time.Second, cmp.Or(strings.TrimSpace(*app), *grep), meta, func(ctx context.Context, eng *probe.Engine) *probe.Report {
 		return eng.Recent(ctx, mins, cf.workspace, *app, *grep, *tail, cf.previous)
 	})
 }

@@ -5,11 +5,39 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
 )
 
 // ErrUnreachable marks network, dial, or timeout errors where an infrastructure provider could not be reached.
 var ErrUnreachable = errors.New("provider unreachable")
+
+// PartialLogError indicates that some pods returned logs while one or more pods failed or timed out.
+type PartialLogError struct {
+	FailedPods []string
+	TotalPods  int
+	Err        error
+}
+
+func (e *PartialLogError) Error() string {
+	if e == nil {
+		return ""
+	}
+	shown := e.FailedPods[:min(len(e.FailedPods), 3)]
+	msg := "partial pod log fetch: failed for " + strings.Join(shown, ", ") + " (" + strconv.Itoa(len(e.FailedPods)) + "/" + strconv.Itoa(e.TotalPods) + " pod(s))"
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	return msg
+}
+
+func (e *PartialLogError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
 
 type Severity string
 

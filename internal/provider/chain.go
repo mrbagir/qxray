@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -161,9 +162,10 @@ func (c *Chain) FetchTargetedLogs(ctx context.Context, ns string, targets []prob
 	var k8sErr error
 	if c.K8s.Configured() && len(targets) > 0 {
 		entries, err := c.K8s.FetchWorkspaceLogs(ctx, ns, targets, minutes, tailPerPod, grep, previous)
-		if err == nil {
+		var partial *probe.PartialLogError
+		if err == nil || errors.As(err, &partial) {
 			c.recordUsed("direct:k8s-logs")
-			return entries, "direct:k8s-logs", nil
+			return entries, "direct:k8s-logs", err
 		}
 		k8sErr = err
 	}
