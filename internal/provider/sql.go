@@ -25,8 +25,7 @@ const (
 )
 
 var (
-	pgPlaceholderRe = regexp.MustCompile(`\$\d+`)
-	pgxEncodeArgRe  = regexp.MustCompile(`failed to encode args\[(\d+)\]:`)
+	pgxEncodeArgRe = regexp.MustCompile(`failed to encode args\[(\d+)\]:`)
 )
 
 // SQLClient executes strictly read-only queries against PostgreSQL (pgx) or MySQL/MariaDB (go-sql-driver/mysql).
@@ -159,14 +158,20 @@ func queryPostgres(ctx context.Context, dsn, displayName, sqlText string, maxRow
 
 	execArgs := slices.Clone(args)
 	var (
+		tx   pgx.Tx
 		rows pgx.Rows
 		qErr error
 	)
 	for attempt := 0; attempt <= len(execArgs); attempt++ {
-		rows, qErr = conn.Query(ctx, sqlText, execArgs...)
+		tx, qErr = conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+		if qErr != nil {
+			return nil, qErr
+		}
+		rows, qErr = tx.Query(ctx, sqlText, execArgs...)
 		if qErr == nil {
 			break
 		}
+		_ = tx.Rollback(ctx)
 		if nextArgs, ok := coercePostgresArgOnEncodeErr(qErr, execArgs); ok {
 			execArgs = nextArgs
 			continue
@@ -176,6 +181,7 @@ func queryPostgres(ctx context.Context, dsn, displayName, sqlText string, maxRow
 	if qErr != nil {
 		return nil, qErr
 	}
+	defer tx.Rollback(ctx)
 	defer rows.Close()
 
 	descs := rows.FieldDescriptions()
@@ -220,8 +226,17 @@ func queryMySQL(ctx context.Context, dsn, displayName, sqlText string, maxRows i
 	}
 	defer db.Close()
 
-	normalizedSQL := convertMySQLPlaceholders(sqlText)
-	rows, err := db.QueryContext(ctx, normalizedSQL, args...)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	normalizedSQL, boundArgs, err := convertMySQLPlaceholders(sqlText, args)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, normalizedSQL, boundArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -297,12 +312,62 @@ func coercePostgresArgOnEncodeErr(err error, args []any) ([]any, bool) {
 	return nil, false
 }
 
-// convertMySQLPlaceholders converts Postgres-style $1/$2 positional parameters to ? when no ? is present.
-func convertMySQLPlaceholders(q string) string {
+// convertMySQLPlaceholders converts Postgres-style $1/$2 positional parameters to ? when no ? is present,
+// expanding and reordering bound arguments to match repeated or out-of-order references (e.g. WHERE id = $1 OR ref = $1).
+func convertMySQLPlaceholders(q string, args []any) (string, []any, error) {
 	if strings.Contains(q, "?") || !strings.Contains(q, "$") {
-		return q
+		return q, args, nil
 	}
-	return pgPlaceholderRe.ReplaceAllString(q, "?")
+	var (
+		b       strings.Builder
+		outArgs []any
+		changed bool
+	)
+	b.Grow(len(q))
+	for i := 0; i < len(q); {
+		if q[i] == '\'' {
+			start := i
+			i++
+			for i < len(q) {
+				if q[i] == '\\' && i+1 < len(q) {
+					i += 2
+					continue
+				}
+				if q[i] == '\'' {
+					if i+1 < len(q) && q[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			b.WriteString(q[start:i])
+			continue
+		}
+		if q[i] == '$' && i+1 < len(q) && q[i+1] >= '0' && q[i+1] <= '9' {
+			j := i + 1
+			for j < len(q) && q[j] >= '0' && q[j] <= '9' {
+				j++
+			}
+			idx, err := strconv.Atoi(q[i+1 : j])
+			if err != nil || idx < 1 || idx > len(args) {
+				return "", nil, fmt.Errorf("placeholder %s out of range (have %d args)", q[i:j], len(args))
+			}
+			outArgs = append(outArgs, args[idx-1])
+			b.WriteByte('?')
+			changed = true
+			i = j
+			continue
+		}
+		b.WriteByte(q[i])
+		i++
+	}
+	if !changed {
+		return q, args, nil
+	}
+	return b.String(), outArgs, nil
 }
 
 func normalizeDBValue(v any) any {
@@ -321,6 +386,10 @@ func normalizeDBValue(v any) any {
 		}
 		return redact.Text(s)
 	case string:
+		s := strings.TrimSpace(x)
+		if (strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[")) && json.Valid([]byte(s)) {
+			return string(redact.JSON([]byte(x)))
+		}
 		return redact.Text(x)
 	default:
 		return redact.Any(x)

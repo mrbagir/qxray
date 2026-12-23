@@ -14,14 +14,16 @@ import (
 )
 
 var (
-	entityIDExtractRe = regexp.MustCompile(`(?i)(?:order_?id|task_?id|entity_?id|payment_?id|job_?id)["':\s=]+([A-Za-z0-9_-]{4,32})`)
-	traceIDExtractRe  = regexp.MustCompile(`(?i)(?:trace_?id|correlation_?id|request_?id|x-request-id|process_?id)["':\s=]+([a-zA-Z0-9_.-]{6,64})`)
-	uuidPatternRe     = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	digitsExtractRe   = regexp.MustCompile(`\d+`)
-	clusterTSRe       = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?`)
-	clusterUUIDRe     = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
-	clusterHexRe      = regexp.MustCompile(`(?i)\b[0-9a-f]{16,}\b`)
-	clusterLongNumRe  = regexp.MustCompile(`\b\d{5,}\b`)
+	entityIDExtractRe   = regexp.MustCompile(`(?i)(?:order_?id|task_?id|entity_?id|payment_?id|job_?id)["':\s=]+([A-Za-z0-9_-]{4,32})`)
+	traceIDExtractRe    = regexp.MustCompile(`(?i)(?:trace_?id|correlation_?id|request_?id|x-request-id|process_?id)["':\s=]+([a-zA-Z0-9_.-]{6,64})`)
+	uuidPatternRe       = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	pureDigitsRe        = regexp.MustCompile(`^\d+$`)
+	pureHexHashRe       = regexp.MustCompile(`^[0-9a-f]{7,}$`)
+	prefixedNumericIDRe = regexp.MustCompile(`^[A-Za-z][A-Za-z_-]*(\d{3,})(?:-\d+)?$`)
+	clusterTSRe         = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?`)
+	clusterUUIDRe       = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	clusterHexRe        = regexp.MustCompile(`(?i)\b[0-9a-f]{16,}\b`)
+	clusterLongNumRe    = regexp.MustCompile(`\b\d{5,}\b`)
 )
 
 // EscapeSQLStr safely escapes string literals for ClickHouse/SQL WHERE clauses.
@@ -85,10 +87,13 @@ func BuildSQLGrepClause(raw string) string {
 
 func normalizeEntityInput(raw string) string {
 	s := strings.TrimSpace(raw)
-	if uuidPatternRe.MatchString(s) {
+	if uuidPatternRe.MatchString(s) || pureDigitsRe.MatchString(s) || pureHexHashRe.MatchString(s) {
 		return s
 	}
-	return cmp.Or(digitsExtractRe.FindString(s), s)
+	if m := prefixedNumericIDRe.FindStringSubmatch(s); len(m) == 2 {
+		return m[1]
+	}
+	return s
 }
 
 func matchesQueryWhen(when string, rctx ResolvedContext) bool {
@@ -195,11 +200,13 @@ func applyQueryExtracts(extract map[string]string, row map[string]any, rctx *Res
 
 func buildCorrelationGrep(rctx ResolvedContext) string {
 	var terms []string
+	rawTrim := strings.TrimSpace(rctx.RawInput)
 	add := func(v string) {
 		v = strings.TrimSpace(v)
-		if v != "" && !slices.Contains(terms, v) {
-			terms = append(terms, v)
+		if v == "" || (len(v) < 4 && v != rawTrim) || slices.Contains(terms, v) {
+			return
 		}
+		terms = append(terms, v)
 	}
 	add(rctx.RawInput)
 	add(rctx.ID)

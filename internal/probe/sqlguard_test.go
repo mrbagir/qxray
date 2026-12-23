@@ -10,6 +10,8 @@ func TestValidateReadOnlySQL(t *testing.T) {
 		"EXPLAIN SELECT * FROM orders WHERE id = 1",
 		"SHOW TABLES",
 		"SELECT 'DELETE FROM foo' AS safe_literal, created_at FROM logs",
+		"SELECT '/*! not executable inside string */' AS safe_literal",
+		"SELECT payload #>> '{error,code}' FROM events WHERE id = $1",
 		"/* update comment */ SELECT id FROM orders -- drop table orders",
 		"SELECT $$INSERT INTO x VALUES (1)$$ AS dollar_literal",
 	}
@@ -38,6 +40,15 @@ func TestValidateReadOnlySQL(t *testing.T) {
 		"SELECT LOAD_FILE('/etc/passwd')",
 		"SELECT * INTO OUTFILE '/tmp/x' FROM orders",
 		"SELECT * INTO TEMP tmp_orders FROM orders",
+		"WITH x AS (UPDATE ONLY orders SET status = 'X' RETURNING *) SELECT * FROM x",
+		"WITH x AS (UPDATE orders AS o SET status = 'X' RETURNING *) SELECT * FROM x",
+		`WITH x AS (UPDATE "my orders" SET status = 'X' RETURNING *) SELECT * FROM x`,
+		"WITH x AS (DELETE ONLY FROM orders RETURNING *) SELECT * FROM x",
+		"SELECT 1 /*!50000 INTO OUTFILE '/tmp/x' */",
+		`SELECT 'x\' , ' ; DROP TABLE orders -- '`,
+		`SELECT 'x\' ; DROP TABLE orders -- '`,
+		"SELECT 'unterminated",
+		"SELECT /* unterminated comment",
 	}
 	for _, sql := range blocked {
 		if err := ValidateReadOnlySQL(sql); err == nil {

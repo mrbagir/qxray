@@ -1150,3 +1150,47 @@ func TestTraceAppsRuleSnippetAndWorkspaceDBDeduplication(t *testing.T) {
 		}
 	})
 }
+
+func TestNormalizeEntityInputAndCorrelationGrep(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "hex_short_hash_lower", raw: "4f8fe084", want: "4f8fe084"},
+		{name: "hex_short_hash_a96", raw: "a96e24c7", want: "a96e24c7"},
+		{name: "hex_short_hash_upper", raw: "F4A943AB", want: "F4A943AB"},
+		{name: "hex_leading_letter_digits", raw: "a1234567", want: "a1234567"},
+		{name: "uuid_unchanged", raw: "550e8400-e29b-41d4-a716-446655440000", want: "550e8400-e29b-41d4-a716-446655440000"},
+		{name: "pure_digits", raw: "20948750", want: "20948750"},
+		{name: "prefixed_numeric_code", raw: "ORD20948750", want: "20948750"},
+		{name: "prefixed_numeric_with_dash_suffix", raw: "INV20957675-1", want: "20957675"},
+		{name: "prefixed_separator_numeric", raw: "TXN-001234", want: "001234"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := normalizeEntityInput(tc.raw); got != tc.want {
+				t.Fatalf("normalizeEntityInput(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("correlation_grep_skips_short_derived_tokens", func(t *testing.T) {
+		got := buildCorrelationGrep(ResolvedContext{
+			RawInput: "4f8fe084",
+			ID:       "4",
+			TraceID:  "trc-998877",
+			Vars:     map[string]string{"process_id": "12", "external_id": "EXT-999"},
+		})
+		if got != "4f8fe084|trc-998877|EXT-999" {
+			t.Fatalf("unexpected correlation grep: %q", got)
+		}
+	})
+
+	t.Run("hex_id_does_not_match_numeric_query", func(t *testing.T) {
+		rctx := ResolvedContext{RawInput: "4f8fe084", ID: normalizeEntityInput("4f8fe084")}
+		if matchesQueryWhen("numeric", rctx) {
+			t.Fatalf("hex id %q must not match numeric query condition", rctx.ID)
+		}
+	})
+}

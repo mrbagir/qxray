@@ -76,3 +76,36 @@ func TestJSONPreservesValidEscaping(t *testing.T) {
 		t.Fatalf("unexpected decoded JSON: %+v", decoded)
 	}
 }
+
+func TestJSONAndAnyRedactSensitiveArrays(t *testing.T) {
+	raw := []byte(`{"headers":{"Authorization":["Basic dXNlcjpzZWNyZXQ=","Bearer tok_secret_99"],"X-Api-Key":["KEY_ALPHA","KEY_BETA"],"Accept":["application/json"]},"ok":"visible"}`)
+	out := JSON(raw)
+	if !json.Valid(out) {
+		t.Fatalf("invalid JSON after array redaction: %s", string(out))
+	}
+	s := string(out)
+	for _, secret := range []string{"dXNlcjpzZWNyZXQ=", "tok_secret_99", "KEY_ALPHA", "KEY_BETA"} {
+		if strings.Contains(s, secret) {
+			t.Fatalf("secret %q leaked in redacted JSON: %s", secret, s)
+		}
+	}
+	if !strings.Contains(s, `"application/json"`) || !strings.Contains(s, `"visible"`) {
+		t.Fatalf("safe values unexpectedly modified: %s", s)
+	}
+
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	redactedAny := Any(parsed)
+	anyBytes, _ := json.Marshal(redactedAny)
+	as := string(anyBytes)
+	for _, secret := range []string{"dXNlcjpzZWNyZXQ=", "tok_secret_99", "KEY_ALPHA", "KEY_BETA"} {
+		if strings.Contains(as, secret) {
+			t.Fatalf("secret %q leaked in redact.Any: %s", secret, as)
+		}
+	}
+	if !strings.Contains(as, `"application/json"`) || !strings.Contains(as, `"visible"`) {
+		t.Fatalf("safe values unexpectedly modified in redact.Any: %s", as)
+	}
+}

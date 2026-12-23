@@ -39,13 +39,26 @@ func JSON(raw []byte) []byte {
 	var out bytes.Buffer
 	out.Grow(len(raw))
 	lastKeySensitive := false
+	sensitiveArrayDepth := 0
 
 	for i := 0; i < len(raw); {
 		ch := raw[i]
 		if ch != '"' {
 			out.WriteByte(ch)
 			switch ch {
-			case ',', '{', '[', '}', ']':
+			case '[':
+				if sensitiveArrayDepth > 0 {
+					sensitiveArrayDepth++
+				} else if lastKeySensitive {
+					sensitiveArrayDepth = 1
+					lastKeySensitive = false
+				}
+			case ']':
+				if sensitiveArrayDepth > 0 {
+					sensitiveArrayDepth--
+				}
+				lastKeySensitive = false
+			case ',', '{', '}':
 				lastKeySensitive = false
 			}
 			i++
@@ -89,7 +102,7 @@ func JSON(raw []byte) []byte {
 			continue
 		}
 
-		if lastKeySensitive && strings.TrimSpace(val) != "" {
+		if (lastKeySensitive || sensitiveArrayDepth > 0) && strings.TrimSpace(val) != "" {
 			val = "<REDACTED>"
 		} else {
 			val = Text(val)
@@ -120,8 +133,8 @@ func Any(v any) any {
 	case map[string]any:
 		cp := make(map[string]any, len(x))
 		for k, val := range x {
-			if s, ok := val.(string); ok && sensitiveKeyRe.MatchString(k) && strings.TrimSpace(s) != "" {
-				cp[k] = "<REDACTED>"
+			if sensitiveKeyRe.MatchString(k) {
+				cp[k] = redactSensitiveValue(val)
 				continue
 			}
 			cp[k] = Any(val)
@@ -141,5 +154,33 @@ func Any(v any) any {
 		return cp
 	default:
 		return v
+	}
+}
+
+func redactSensitiveValue(v any) any {
+	switch x := v.(type) {
+	case string:
+		if strings.TrimSpace(x) != "" {
+			return "<REDACTED>"
+		}
+		return x
+	case []string:
+		cp := make([]string, len(x))
+		for i, s := range x {
+			if strings.TrimSpace(s) != "" {
+				cp[i] = "<REDACTED>"
+			} else {
+				cp[i] = s
+			}
+		}
+		return cp
+	case []any:
+		cp := make([]any, len(x))
+		for i, el := range x {
+			cp[i] = redactSensitiveValue(el)
+		}
+		return cp
+	default:
+		return Any(v)
 	}
 }

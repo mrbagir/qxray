@@ -237,14 +237,37 @@ func TestK8sFetchPodLogsSupportsRegexAndBREAlternation(t *testing.T) {
 }
 
 func TestConvertMySQLPlaceholders(t *testing.T) {
-	got := convertMySQLPlaceholders("SELECT * FROM orders WHERE id = $1 AND user_id = $2 LIMIT 5")
+	got, gotArgs, err := convertMySQLPlaceholders("SELECT * FROM orders WHERE id = $1 AND user_id = $2 LIMIT 5", []any{10, 20})
 	want := "SELECT * FROM orders WHERE id = ? AND user_id = ? LIMIT 5"
-	if got != want {
-		t.Fatalf("got %q, want %q", got, want)
+	if err != nil || got != want || len(gotArgs) != 2 || gotArgs[0] != 10 || gotArgs[1] != 20 {
+		t.Fatalf("got=%q args=%v err=%v, want=%q", got, gotArgs, err, want)
+	}
+	repSQL, repArgs, err := convertMySQLPlaceholders("SELECT '$100' AS tag FROM orders WHERE id = $1 OR ref = $1 AND status = $2", []any{"abc", "FAILED"})
+	wantRep := "SELECT '$100' AS tag FROM orders WHERE id = ? OR ref = ? AND status = ?"
+	if err != nil || repSQL != wantRep || len(repArgs) != 3 || repArgs[0] != "abc" || repArgs[1] != "abc" || repArgs[2] != "FAILED" {
+		t.Fatalf("repeated placeholder failed: sql=%q args=%v err=%v", repSQL, repArgs, err)
+	}
+	if _, _, err := convertMySQLPlaceholders("SELECT * FROM orders WHERE id = $2", []any{10}); err == nil {
+		t.Fatalf("expected out-of-range placeholder error")
 	}
 	native := "SELECT * FROM orders WHERE id = ?"
-	if convertMySQLPlaceholders(native) != native {
-		t.Fatalf("expected native ? query unchanged")
+	nSQL, nArgs, err := convertMySQLPlaceholders(native, []any{10})
+	if err != nil || nSQL != native || len(nArgs) != 1 {
+		t.Fatalf("expected native ? query unchanged, got=%q args=%v err=%v", nSQL, nArgs, err)
+	}
+}
+
+func TestNormalizeDBValueRedactsJSONTextAndArrays(t *testing.T) {
+	in := `{"Authorization":["Basic dXNlcjpzZWNyZXQ="],"api_key":["SECRET_K1"],"status":"ok"}`
+	out, ok := normalizeDBValue(in).(string)
+	if !ok {
+		t.Fatalf("expected string result, got %T", normalizeDBValue(in))
+	}
+	if strings.Contains(out, "dXNlcjpzZWNyZXQ=") || strings.Contains(out, "SECRET_K1") {
+		t.Fatalf("secret leaked in normalizeDBValue string JSON: %s", out)
+	}
+	if !strings.Contains(out, `"status":"ok"`) {
+		t.Fatalf("safe field altered: %s", out)
 	}
 }
 
