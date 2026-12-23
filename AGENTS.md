@@ -24,6 +24,22 @@ When the user asks to investigate an incident, entity ID, trace ID, or service e
    - Use `extends: <preset>` (or a base preset with `default: true`) when multiple services share base `lookup` queries or cluster config from `~/.config/qxray/presets/`.
 
 4. **Strict Read-Only Contract**:
-   - `qxray` is strictly read-only (`SELECT`, CTE `WITH ... SELECT`, `SHOW`, non-ANALYZE `EXPLAIN`; max 50 rows/query).
+   - `qxray` is strictly read-only (`SELECT`, CTE `WITH ... SELECT`, `SHOW`, non-ANALYZE `EXPLAIN`; max 50 rows/query), enforced by both `sqlguard` and native database `READ ONLY` transactions.
    - Never attempt state-changing SQL or write operations through `qxray`.
    - For HyperDX, always expect a **Personal API access key** (`HYPERDX_API_KEY`), never an Ingestion key.
+
+## Architecture & Triage Governance (Ponytail Gate)
+
+Before proposing or writing Go changes to `qxray` itself:
+
+1. **Keep the Collector vs. Semantic Judge boundary crisp**:
+   - Go core is a deterministic, safe evidence collector — do **not** add domain-specific column names, status strings, or business heuristics to `extractRowError` or `embed/rules/core_rules.yaml`.
+   - For non-standard DB failure statuses, declare `fail_when` (or `detect_errors: false` for history/audit tables) on the workspace `YAMLQuery`, or express complex rules with SQL `CASE WHEN ... AS error_message`.
+2. **Classify every issue before coding**:
+   - *Contract or safety bug* → fix in Go and add a regression case to the conformance, fuzz, or replay test suite.
+   - *Bad workspace YAML or `.env`* → fix in the user's config, not in Go.
+   - *AI workflow mistake* → clarify `AGENTS.md`, not Go.
+   - *New CLI flag or hint* → require recurrence across at least 2 independent sessions in telemetry before adding.
+3. **One root cause per commit & single source of truth**:
+   - Never duplicate problem predicates (`IsProblem`), gap reasons (`GapReason`), stage kinds (`StageKind`), log keywords, or trace ID parsers.
+   - Freeze 0%-utilization legacy surface area (`presets/` inheritance, `recent_queries`, custom rule DSL expansion): preserve backward compatibility without adding new complexity.

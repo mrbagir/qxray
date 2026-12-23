@@ -18,6 +18,13 @@ jobs:
         run: go vet ./...
       - name: Test with race detector
         run: go test -race -cover ./...
+      - name: Fuzz smoke tests
+        run: |
+          go test -fuzz=FuzzRedactJSON -fuzztime=3s ./internal/redact
+          go test -fuzz=FuzzRedactText -fuzztime=3s ./internal/redact
+          go test -fuzz=FuzzValidateReadOnlySQL -fuzztime=3s ./internal/probe
+          go test -fuzz=FuzzParseLogFilter -fuzztime=3s ./internal/probe
+          go test -fuzz=FuzzNormalizeEntityInput -fuzztime=3s ./internal/probe
       - name: Cross-compile check
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /dev/null .

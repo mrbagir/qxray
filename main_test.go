@@ -2,6 +2,8 @@ package main
 
 import (
 	"flag"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -211,6 +213,65 @@ func TestWorkspaceSubcommands(t *testing.T) {
 		}
 		if err := runWorkspace([]string{"match", "ORD-123", "--format", "json"}); err != nil {
 			t.Fatalf("workspace match json failed: %v", err)
+		}
+	})
+}
+
+func TestCLISubcommandsSmoke(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+	t.Setenv("QXRAY_TELEMETRY_OFF", "1")
+
+	t.Run("init_and_schema_and_stats", func(t *testing.T) {
+		if err := runInit(nil); err != nil {
+			t.Fatalf("runInit failed: %v", err)
+		}
+		if err := runSchema(); err != nil {
+			t.Fatalf("runSchema failed: %v", err)
+		}
+		if err := runStats([]string{"--format", "json", "--last", "7d"}); err != nil {
+			t.Fatalf("runStats json failed: %v", err)
+		}
+		if err := runStats([]string{"--format", "text"}); err != nil {
+			t.Fatalf("runStats text failed: %v", err)
+		}
+	})
+
+	t.Run("validate_workspace_and_rules_and_reject_invalid", func(t *testing.T) {
+		dir := t.TempDir()
+		goodWS := filepath.Join(dir, "orders.yaml")
+		if err := os.WriteFile(goodWS, []byte("name: orders\nqueries:\n  - id: q1\n    sql: SELECT 1\n    fail_when:\n      - column: status\n        not_in: ['OK']\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runValidate([]string{goodWS}); err != nil {
+			t.Fatalf("expected valid workspace accepted, got %v", err)
+		}
+		badWS := filepath.Join(dir, "bad.yaml")
+		if err := os.WriteFile(badWS, []byte("name: bad\nqueries:\n  - id: q1\n    sql: DELETE FROM orders\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runValidate([]string{badWS}); err == nil {
+			t.Fatal("expected write SQL workspace rejected by runValidate")
+		}
+	})
+
+	t.Run("probe_commands_validate_args_and_formats", func(t *testing.T) {
+		if err := runCheck(nil); err == nil {
+			t.Fatal("expected runCheck without args to fail")
+		}
+		if err := runTrace(nil); err == nil {
+			t.Fatal("expected runTrace without args to fail")
+		}
+		if err := runRecent([]string{"--format", "xml"}); err == nil {
+			t.Fatal("expected runRecent invalid format to fail")
+		}
+		emptyEnv := filepath.Join(tmpHome, "empty.env")
+		if err := os.WriteFile(emptyEnv, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runCheck([]string{"4f8fe084", "--format", "ai", "--env-file", emptyEnv}); err != nil {
+			t.Fatalf("expected unconfigured check to return clean INCOMPLETE report without error, got %v", err)
 		}
 	})
 }
