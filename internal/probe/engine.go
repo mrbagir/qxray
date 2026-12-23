@@ -100,7 +100,7 @@ func (e *Engine) Investigate(ctx context.Context, rawInput, workspaceHint string
 		rep.Workspace = cmp.Or(strings.TrimSpace(workspaceHint), "generic")
 		rep.Gaps = append(rep.Gaps, Gap{
 			Probe:  "env.config",
-			Reason: "no_providers_configured",
+			Reason: GapNoProviders,
 			Hint:   "No infrastructure providers are configured. Run 'qxray setup' (interactive) or 'qxray doctor' to check your .env / kubeconfig.",
 		})
 		finalizeReport(rep, e.backend.ProvidersUsed(), start)
@@ -130,7 +130,7 @@ func (e *Engine) Investigate(ctx context.Context, rawInput, workspaceHint string
 		rep.Workspace = "generic"
 		rep.Gaps = append(rep.Gaps, Gap{
 			Probe:  "workspace.yaml",
-			Reason: "no_workspace_config",
+			Reason: GapNoWorkspace,
 			Hint:   "No matching ./.qxray.yaml or ~/.config/qxray/workspaces/<name>.yaml found. Run 'qxray discover --format json' or 'qxray schema' to create one and verify with 'qxray validate <file>'.",
 		})
 	}
@@ -186,8 +186,8 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint, appFilter st
 	}
 	traceDur := time.Since(start)
 	if err != nil {
-		st, gap := failStage("0. Trace Logs", SeverityWarn, "Failed to trace identifier in logs: "+err.Error(), traceDur,
-			"log.trace", "unreachable", "Configure LOKI_URL, KIBANA_URL/ELASTIC_URL, HYPERDX_URL+HYPERDX_API_KEY, or Kubernetes access in .env and run 'qxray doctor'.")
+		st, gap := failStage("0. Trace Logs", StageKindLogs, SeverityWarn, "Failed to trace identifier in logs: "+err.Error(), traceDur,
+			"log.trace", GapUnreachable, "Configure LOKI_URL, KIBANA_URL/ELASTIC_URL, HYPERDX_URL+HYPERDX_API_KEY, or Kubernetes access in .env and run 'qxray doctor'.")
 		appendStage(nil, rep, st, nil, gap)
 	} else {
 		appSet := make(map[string]struct{})
@@ -231,7 +231,7 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint, appFilter st
 							hint += " Note: one or more scanned pods started within the lookback window (possible restart/deploy); older container logs may be gone."
 						}
 					}
-					gap = &Gap{Probe: "log.trace", Reason: "no_logs_found", Hint: hint}
+					gap = &Gap{Probe: "log.trace", Reason: GapNoLogsFound, Hint: hint}
 				}
 			} else {
 				hint := fmt.Sprintf("No logs matched %q in the last %d minutes (%s", traceID, lastMinutes, widenWindowAdvice(lastMinutes))
@@ -239,11 +239,12 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint, appFilter st
 					hint += ", or pass --app <deployment1,deployment2> to search live K8s pod logs"
 				}
 				hint += ")."
-				gap = &Gap{Probe: "log.trace", Reason: "no_logs_found", Hint: hint}
+				gap = &Gap{Probe: "log.trace", Reason: GapNoLogsFound, Hint: hint}
 			}
 		}
 		appendStage(nil, rep, StageResult{
 			Name:       "0. Trace Logs",
+			Kind:       StageKindLogs,
 			Status:     status,
 			Provider:   prov,
 			Summary:    fmt.Sprintf("%d log entries across %d app(s); extracted id=%q", len(logs), len(matchedAppSet), rep.Context.ID),
@@ -357,8 +358,8 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 		}
 
 		if err != nil {
-			st, gap := failStage("1. Recent Logs", SeverityWarn, "Failed to fetch recent logs: "+err.Error(), time.Since(stStart),
-				"recent.logs", "unreachable", "Configure LOKI_URL, KIBANA_URL/ELASTIC_URL, HYPERDX_URL+HYPERDX_API_KEY, or Kubernetes access in .env and run 'qxray doctor'.")
+			st, gap := failStage("1. Recent Logs", StageKindLogs, SeverityWarn, "Failed to fetch recent logs: "+err.Error(), time.Since(stStart),
+				"recent.logs", GapUnreachable, "Configure LOKI_URL, KIBANA_URL/ELASTIC_URL, HYPERDX_URL+HYPERDX_API_KEY, or Kubernetes access in .env and run 'qxray doctor'.")
 			appendStage(&mu, rep, st, nil, gap)
 			return nil
 		}
@@ -407,11 +408,11 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 							hint += " Note: one or more scanned pods started within the lookback window (possible restart/deploy); older container logs may be gone."
 						}
 					}
-					gap = &Gap{Probe: "recent.logs", Reason: "no_logs_found", Hint: hint}
+					gap = &Gap{Probe: "recent.logs", Reason: GapNoLogsFound, Hint: hint}
 				}
 			} else {
 				hint := fmt.Sprintf("No logs matched grep=%q in the last %dm via %s (%s, add -p/--previous, or check another log provider).", grepStr, lastMinutes, prov, widenWindowAdvice(lastMinutes))
-				gap = &Gap{Probe: "recent.logs", Reason: "no_logs_found", Hint: hint}
+				gap = &Gap{Probe: "recent.logs", Reason: GapNoLogsFound, Hint: hint}
 			}
 		} else if len(logs) == 0 && caps.K8s && len(explicitApps) > 0 {
 			if _, noPods := e.inspectTargetPods(gctx, targetNS, targets); noPods {
@@ -430,6 +431,7 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 		defer mu.Unlock()
 		rep.Stages = append(rep.Stages, StageResult{
 			Name:       "1. Recent Logs",
+			Kind:       StageKindLogs,
 			Status:     st,
 			Provider:   prov,
 			Summary:    summaryText,
@@ -545,7 +547,7 @@ func (e *Engine) runParallelStages(ctx context.Context, rep *Report, ws *Workspa
 				}
 				st, findings, gap = e.runK8sHealthProbe(gctx, targetNS, deployFilters, reqEnvs)
 			} else {
-				st = StageResult{Name: "6. Kubernetes & Logs", Status: SeverityOK, Provider: "logs", Summary: "Log correlation check (skipped unfiltered cluster-wide K8s scan)"}
+				st = StageResult{Name: "6. Kubernetes & Logs", Kind: StageKindK8s, Status: SeverityOK, Provider: "logs", Summary: "Log correlation check (skipped unfiltered cluster-wide K8s scan)"}
 			}
 
 			var logEntries []LogEntry
@@ -562,7 +564,7 @@ func (e *Engine) runParallelStages(ctx context.Context, rep *Report, ws *Workspa
 					} else {
 						logGap = &Gap{
 							Probe:  "k8s.logs",
-							Reason: "log_fetch_error",
+							Reason: GapLogFetchError,
 							Hint:   fmt.Sprintf("Targeted pod log fetch incomplete (%v); try 'qxray recent --env %s --app <deployment> --grep %q'.", lErr, e.backend.EnvName(), corrPattern),
 						}
 					}
@@ -736,7 +738,7 @@ func hasAnyCheckEvidence(stages []StageResult) bool {
 		if logs, ok := st.Data["matched_logs"].([]LogEntry); ok && len(logs) > 0 {
 			return true
 		}
-		if strings.HasPrefix(st.Name, "1. Lookup DB") || strings.HasPrefix(st.Name, "2. Workspace DB") {
+		if st.Kind == StageKindLookupDB || st.Kind == StageKindWorkspaceDB {
 			if len(st.Data) > 0 {
 				return true
 			}
@@ -770,21 +772,21 @@ func finalizeReport(rep *Report, providers []string, start time.Time) {
 		rep.Verdict = Verdict{Status: "WARNING", Summary: fmt.Sprintf("%d warning(s): %s", warnCount, warnMsg)}
 	case len(rep.ProvidersUsed) == 0 && (len(rep.Gaps) > 0 || len(rep.Stages) == 0):
 		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: "No infrastructure providers were reachable; check 'gaps' and run 'qxray doctor'."}
-	case rep.Mode == "trace" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_matching_pods" }) && rep.Context.ID == "":
+	case rep.Mode == "trace" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == GapNoMatchingPods }) && rep.Context.ID == "":
 		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: "No running pods matched the requested --app filter in this namespace (run 'qxray discover' to check actual deployment names)."}
-	case rep.Mode == "trace" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_logs_found" }) && rep.Context.ID == "":
+	case rep.Mode == "trace" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == GapNoLogsFound }) && rep.Context.ID == "":
 		mins := cmp.Or(rep.Context.LastWindowMinute, 180)
 		advice := widenWindowAdvice(mins)
 		if len(rep.Context.Apps) == 0 {
 			advice += ", or pass --app <deployment> to search live K8s pod logs"
 		}
 		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: fmt.Sprintf("No logs matched this trace identifier in the last %d minutes (%s).", mins, advice)}
-	case rep.Mode == "recent" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_matching_pods" }):
+	case rep.Mode == "recent" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == GapNoMatchingPods }):
 		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: "No running pods matched the requested --app filter in this namespace (run 'qxray discover' to check actual deployment names)."}
-	case rep.Mode == "recent" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_logs_found" }):
+	case rep.Mode == "recent" && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == GapNoLogsFound }):
 		mins := cmp.Or(rep.Context.LastWindowMinute, 10)
 		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: fmt.Sprintf("No logs matched the grep pattern in the last %d minutes (%s, add -p, or check scanned_pods age).", mins, widenWindowAdvice(mins))}
-	case rep.Mode == "check" && len(rep.Timeline) == 0 && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == "no_workspace_config" }) && !hasAnyCheckEvidence(rep.Stages):
+	case rep.Mode == "check" && len(rep.Timeline) == 0 && slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Reason == GapNoWorkspace }) && !hasAnyCheckEvidence(rep.Stages):
 		rep.Verdict = Verdict{Status: "INCOMPLETE", Summary: "No workspace matched this input and 0 correlated logs or cache keys were found (use 'qxray workspace list', pass -w <workspace>, or run 'qxray recent --app <svc> --grep <id>')."}
 	default:
 		rep.Verdict = Verdict{Status: "HEALTHY", Summary: "No critical anomalies detected across executed probes."}
@@ -828,7 +830,7 @@ func (e *Engine) appendLoadErrorGap(rep *Report) {
 	}
 	rep.Gaps = append(rep.Gaps, Gap{
 		Probe:  "workspace.yaml",
-		Reason: "yaml_validation_errors",
+		Reason: GapYAMLValidation,
 		Hint:   strings.Join(e.registry.LoadErrors, "; ") + " — Run 'qxray schema' for valid fields, update the YAML file, and verify with 'qxray validate <file>'.",
 	})
 }
@@ -870,7 +872,7 @@ func (e *Engine) noMatchingPodsGap(probeName, targetNS string, apps []string) *G
 	}
 	return &Gap{
 		Probe:  probeName,
-		Reason: "no_matching_pods",
+		Reason: GapNoMatchingPods,
 		Hint:   fmt.Sprintf("No pods matched app filter [%s] in namespace %s (0 pods scanned). Run 'qxray discover --env %s%s' to check actual deployment names.", strings.Join(apps, ","), ns, e.backend.EnvName(), filterHint),
 	}
 }

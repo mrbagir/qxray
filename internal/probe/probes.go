@@ -11,9 +11,10 @@ import (
 	"time"
 )
 
-func failStage(name string, status Severity, summary string, dur time.Duration, probeName, reason, hint string) (StageResult, *Gap) {
+func failStage(name string, kind StageKind, status Severity, summary string, dur time.Duration, probeName string, reason GapReason, hint string) (StageResult, *Gap) {
 	return StageResult{
 		Name:       name,
+		Kind:       kind,
 		Status:     status,
 		Provider:   "none",
 		Summary:    summary,
@@ -32,7 +33,7 @@ func isDBUnreachableErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, ErrUnreachable) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return true
 	}
 	var netErr net.Error
@@ -52,7 +53,18 @@ func isDBUnreachableErr(err error) bool {
 	return false
 }
 
-func (e *Engine) runLookupQueries(ctx context.Context, wsName string, queries []YAMLQuery, rctx *ResolvedContext) (StageResult, []Finding, []TimelineEvent, *Gap) {
+type querySetOpts struct {
+	wsName          string
+	stageName       string
+	stageKind       StageKind
+	gapProbe        string
+	findingCategory string
+	extractContext  bool
+	skipMsg         string
+	summaryNoun     string
+}
+
+func (e *Engine) executeQuerySet(ctx context.Context, opts querySetOpts, queries []YAMLQuery, rctx *ResolvedContext) (StageResult, []Finding, []TimelineEvent, *Gap) {
 	start := time.Now()
 	results := make(map[string]any)
 	var errs []string
@@ -91,103 +103,17 @@ func (e *Engine) runLookupQueries(ctx context.Context, wsName string, queries []
 		totalRows += res.RowCount
 		if res.RowCount > 0 {
 			results[q.ID] = res.Rows
-			applyQueryExtracts(q.Extract, res.Rows[0], rctx)
-			for _, row := range res.Rows {
-				if errMsg := extractRowError(row); errMsg != "" {
-					findings = append(findings, Finding{
-						Severity: SeverityCrit,
-						Category: "LOOKUP_DB",
-						Message:  fmt.Sprintf("%s.%s: %s", wsName, q.ID, errMsg),
+			if opts.extractContext {
+				applyQueryExtracts(q.Extract, res.Rows[0], rctx)
+				if ts := nonNilStr(res.Rows[0]["created_at"]); ts != "" {
+					timeline = append(timeline, TimelineEvent{
+						Timestamp: ts,
+						Source:    opts.wsName + "." + q.ID,
+						Level:     "INFO",
+						Event:     fmt.Sprintf("Matched lookup %s (status=%s type=%s)", q.ID, nonNilStr(res.Rows[0]["status"]), cmp.Or(rctx.EntityType, "-")),
 					})
 				}
 			}
-			if ts := nonNilStr(res.Rows[0]["created_at"]); ts != "" {
-				timeline = append(timeline, TimelineEvent{
-					Timestamp: ts,
-					Source:    wsName + "." + q.ID,
-					Level:     "INFO",
-					Event:     fmt.Sprintf("Matched lookup %s (status=%s type=%s)", q.ID, nonNilStr(res.Rows[0]["status"]), cmp.Or(rctx.EntityType, "-")),
-				})
-			}
-		}
-	}
-
-	if executed == 0 {
-		return StageResult{
-			Name:       "1. Lookup DB",
-			Status:     SeverityInfo,
-			Provider:   "none",
-			Summary:    fmt.Sprintf("Skipped (%d lookup queries did not match input condition)", len(queries)),
-			DurationMs: time.Since(start).Milliseconds(),
-		}, nil, nil, nil
-	}
-
-	totalSkipped := 0
-	for _, n := range unreachableDB {
-		totalSkipped += n
-	}
-	status := SeverityOK
-	var gap *Gap
-	if len(errs) > 0 && totalRows == 0 {
-		status = SeverityWarn
-		gap = buildDBQueryGap("lookup."+wsName, errs, connErrs, sqlErrs, totalSkipped)
-	}
-	provLabel := cmp.Or(lastProv, "sql")
-	if lastProv == "" && len(errs) > 0 {
-		provLabel = "none"
-	}
-	summary := fmt.Sprintf("%d row(s) across %d lookup queries (%d errors)", totalRows, executed, len(errs))
-	if totalSkipped > 0 {
-		summary = fmt.Sprintf("%d row(s) across %d/%d lookup queries (%d errors, %d skipped on unreachable db)", totalRows, executed, executed+totalSkipped, len(errs), totalSkipped)
-	}
-	return StageResult{
-		Name:       "1. Lookup DB",
-		Status:     status,
-		Provider:   provLabel,
-		Summary:    summary,
-		Data:       results,
-		DurationMs: time.Since(start).Milliseconds(),
-	}, findings, timeline, gap
-}
-
-func (e *Engine) runWorkspaceQueries(ctx context.Context, wsName, stageName, gapProbe string, queries []YAMLQuery, rctx ResolvedContext) (StageResult, []Finding, *Gap) {
-	start := time.Now()
-	results := make(map[string]any)
-	var errs []string
-	var findings []Finding
-	unreachableDB := make(map[string]int)
-	totalRows, executed, connErrs, sqlErrs, lastProv := 0, 0, 0, 0, ""
-
-	for _, q := range queries {
-		if !matchesQueryWhen(q.When, rctx) {
-			continue
-		}
-		args := resolveQueryParams(q.Params, rctx)
-		if hasEmptyQueryParam(args) {
-			continue
-		}
-		dbKey := cmp.Or(strings.TrimSpace(q.DB), "default")
-		if _, dead := unreachableDB[dbKey]; dead {
-			unreachableDB[dbKey]++
-			continue
-		}
-		executed++
-		res, err := e.backend.QueryDB(ctx, q.DB, q.SQL, args...)
-		if err != nil {
-			if isDBUnreachableErr(err) {
-				connErrs++
-				unreachableDB[dbKey] = 0
-				errs = append(errs, fmt.Sprintf("db %s unreachable: %v", dbKey, err))
-			} else {
-				sqlErrs++
-				errs = append(errs, fmt.Sprintf("%s: %v", q.ID, err))
-			}
-			continue
-		}
-		lastProv = res.Provider
-		totalRows += res.RowCount
-		if res.RowCount > 0 {
-			results[q.ID] = res.Rows
 			var errOrder []string
 			errCounts := make(map[string]int)
 			for _, row := range res.Rows {
@@ -199,13 +125,13 @@ func (e *Engine) runWorkspaceQueries(ctx context.Context, wsName, stageName, gap
 				}
 			}
 			for _, errMsg := range errOrder {
-				msg := fmt.Sprintf("%s.%s: %s", wsName, q.ID, errMsg)
+				msg := fmt.Sprintf("%s.%s: %s", opts.wsName, q.ID, errMsg)
 				if n := errCounts[errMsg]; n > 1 {
 					msg += fmt.Sprintf(" (%d rows)", n)
 				}
 				findings = append(findings, Finding{
 					Severity: SeverityCrit,
-					Category: "WORKSPACE_DB",
+					Category: opts.findingCategory,
 					Message:  msg,
 				})
 			}
@@ -214,12 +140,13 @@ func (e *Engine) runWorkspaceQueries(ctx context.Context, wsName, stageName, gap
 
 	if executed == 0 {
 		return StageResult{
-			Name:       stageName,
+			Name:       opts.stageName,
+			Kind:       opts.stageKind,
 			Status:     SeverityInfo,
 			Provider:   "none",
-			Summary:    fmt.Sprintf("Skipped (%d queries did not match when condition or lacked required params)", len(queries)),
+			Summary:    fmt.Sprintf("Skipped (%d %s)", len(queries), opts.skipMsg),
 			DurationMs: time.Since(start).Milliseconds(),
-		}, nil, nil
+		}, nil, nil, nil
 	}
 
 	totalSkipped := 0
@@ -228,26 +155,61 @@ func (e *Engine) runWorkspaceQueries(ctx context.Context, wsName, stageName, gap
 	}
 	status := SeverityOK
 	var gap *Gap
-	if len(errs) > 0 && totalRows == 0 {
+	if len(errs) > 0 {
 		status = SeverityWarn
-		gap = buildDBQueryGap(gapProbe, errs, connErrs, sqlErrs, totalSkipped)
+		gap = buildDBQueryGap(opts.gapProbe, errs, connErrs, sqlErrs, totalSkipped)
 	}
 	provLabel := cmp.Or(lastProv, "sql")
 	if lastProv == "" && len(errs) > 0 {
 		provLabel = "none"
 	}
-	summary := fmt.Sprintf("%d total row(s) across %d queries (%d errors)", totalRows, executed, len(errs))
+	summary := fmt.Sprintf("%d %s across %d %s (%d errors)", totalRows, opts.summaryNoun, executed, cmp.Or(summaryQueryLabel(opts.extractContext), "queries"), len(errs))
 	if totalSkipped > 0 {
-		summary = fmt.Sprintf("%d total row(s) across %d/%d queries (%d errors, %d skipped on unreachable db)", totalRows, executed, executed+totalSkipped, len(errs), totalSkipped)
+		summary = fmt.Sprintf("%d %s across %d/%d %s (%d errors, %d skipped on unreachable db)", totalRows, opts.summaryNoun, executed, executed+totalSkipped, cmp.Or(summaryQueryLabel(opts.extractContext), "queries"), len(errs), totalSkipped)
 	}
 	return StageResult{
-		Name:       stageName,
+		Name:       opts.stageName,
+		Kind:       opts.stageKind,
 		Status:     status,
 		Provider:   provLabel,
 		Summary:    summary,
 		Data:       results,
 		DurationMs: time.Since(start).Milliseconds(),
-	}, findings, gap
+	}, findings, timeline, gap
+}
+
+func summaryQueryLabel(isLookup bool) string {
+	if isLookup {
+		return "lookup queries"
+	}
+	return "queries"
+}
+
+func (e *Engine) runLookupQueries(ctx context.Context, wsName string, queries []YAMLQuery, rctx *ResolvedContext) (StageResult, []Finding, []TimelineEvent, *Gap) {
+	return e.executeQuerySet(ctx, querySetOpts{
+		wsName:          wsName,
+		stageName:       "1. Lookup DB",
+		stageKind:       StageKindLookupDB,
+		gapProbe:        "lookup." + wsName,
+		findingCategory: "LOOKUP_DB",
+		extractContext:  true,
+		skipMsg:         "lookup queries did not match input condition",
+		summaryNoun:     "row(s)",
+	}, queries, rctx)
+}
+
+func (e *Engine) runWorkspaceQueries(ctx context.Context, wsName, stageName, gapProbe string, queries []YAMLQuery, rctx ResolvedContext) (StageResult, []Finding, *Gap) {
+	st, findings, _, gap := e.executeQuerySet(ctx, querySetOpts{
+		wsName:          wsName,
+		stageName:       stageName,
+		stageKind:       StageKindWorkspaceDB,
+		gapProbe:        gapProbe,
+		findingCategory: "WORKSPACE_DB",
+		extractContext:  false,
+		skipMsg:         "queries did not match when condition or lacked required params",
+		summaryNoun:     "total row(s)",
+	}, queries, &rctx)
+	return st, findings, gap
 }
 
 func buildDBQueryGap(probeName string, errs []string, connErrs, sqlErrs, skipped int) *Gap {
@@ -258,19 +220,19 @@ func buildDBQueryGap(probeName string, errs []string, connErrs, sqlErrs, skipped
 	if sqlErrs == 0 && connErrs > 0 {
 		return &Gap{
 			Probe:  probeName,
-			Reason: "unreachable",
+			Reason: GapUnreachable,
 			Hint:   hint + " — Verify VPN/network connectivity and DB credentials with 'qxray doctor'.",
 		}
 	}
-	return &Gap{Probe: probeName, Reason: "query_errors", Hint: hint}
+	return &Gap{Probe: probeName, Reason: GapQueryErrors, Hint: hint}
 }
 
 func (e *Engine) runRabbitProbe(ctx context.Context, filters []string) (StageResult, []Finding, *Gap) {
 	start := time.Now()
 	queues, err := e.backend.CheckRabbitMQ(ctx, filters)
 	if err != nil {
-		st, gap := failStage("3. RabbitMQ Queues", SeverityWarn, "RabbitMQ unreachable: "+err.Error(), time.Since(start),
-			"direct.rabbitmq", "unreachable", "Check RABBITMQ_MGMT_URL / RABBITMQ_USER / RABBITMQ_PASSWORD in .env and run 'qxray doctor'.")
+		st, gap := failStage("3. RabbitMQ Queues", StageKindRabbitMQ, SeverityWarn, "RabbitMQ unreachable: "+err.Error(), time.Since(start),
+			"direct.rabbitmq", GapUnreachable, "Check RABBITMQ_MGMT_URL / RABBITMQ_USER / RABBITMQ_PASSWORD in .env and run 'qxray doctor'.")
 		return st, nil, gap
 	}
 
@@ -322,6 +284,7 @@ func (e *Engine) runRabbitProbe(ctx context.Context, filters []string) (StageRes
 	}
 	return StageResult{
 		Name:       "3. RabbitMQ Queues",
+		Kind:       StageKindRabbitMQ,
 		Status:     status,
 		Provider:   "direct:rabbitmq",
 		Summary:    fmt.Sprintf("Checked %d matching queue(s)", len(queues)),
@@ -334,8 +297,8 @@ func (e *Engine) runRedisProbe(ctx context.Context, prefixes, channels, streams 
 	start := time.Now()
 	snap, err := e.backend.CheckRedis(ctx, prefixes, channels, streams)
 	if err != nil {
-		st, gap := failStage("4. Redis Cache", SeverityWarn, "Redis unreachable: "+err.Error(), time.Since(start),
-			"redis", "unreachable", "Check REDIS_URL or REDIS_ADDR in .env and verify with 'qxray doctor'.")
+		st, gap := failStage("4. Redis Cache", StageKindRedis, SeverityWarn, "Redis unreachable: "+err.Error(), time.Since(start),
+			"redis", GapUnreachable, "Check REDIS_URL or REDIS_ADDR in .env and verify with 'qxray doctor'.")
 		return st, nil, gap
 	}
 	if snap == nil {
@@ -402,6 +365,7 @@ func (e *Engine) runRedisProbe(ctx context.Context, prefixes, channels, streams 
 	}
 	return StageResult{
 		Name:       "4. Redis Cache",
+		Kind:       StageKindRedis,
 		Status:     status,
 		Provider:   snap.Provider,
 		Summary:    summary,
@@ -414,21 +378,22 @@ func (e *Engine) runRundeckProbe(ctx context.Context, filter string) (StageResul
 	start := time.Now()
 	jobs, running, err := e.backend.CheckRundeck(ctx, filter)
 	if err != nil {
-		st, gap := failStage("5. Rundeck Scheduler", SeverityInfo, "Rundeck unreachable: "+err.Error(), time.Since(start),
-			"direct.rundeck", "unreachable", "Check RUNDECK_URL and RUNDECK_TOKEN in .env if this workload depends on scheduled jobs.")
+		st, gap := failStage("5. Rundeck Scheduler", StageKindRundeck, SeverityInfo, "Rundeck unreachable: "+err.Error(), time.Since(start),
+			"direct.rundeck", GapUnreachable, "Check RUNDECK_URL and RUNDECK_TOKEN in .env if this workload depends on scheduled jobs.")
 		return st, nil, gap
 	}
 
 	var findings []Finding
 	status := SeverityOK
 	for _, j := range jobs {
-		if j.Scheduled && (!j.ScheduleEnabled || !j.Enabled) {
+		if j.IsProblem() {
 			status = SeverityWarn
 			findings = append(findings, Finding{Severity: SeverityWarn, Category: "RUNDECK", Message: fmt.Sprintf("Scheduled job %s/%s is DISABLED/PAUSED.", j.Project, j.Name)})
 		}
 	}
 	return StageResult{
 		Name:       "5. Rundeck Scheduler",
+		Kind:       StageKindRundeck,
 		Status:     status,
 		Provider:   "direct:rundeck",
 		Summary:    fmt.Sprintf("%d job(s), %d running execution(s)", len(jobs), len(running)),
@@ -441,8 +406,8 @@ func (e *Engine) runK8sHealthProbe(ctx context.Context, ns string, filters []str
 	start := time.Now()
 	snap, err := e.backend.CheckK8s(ctx, ns, filters, reqEnvs)
 	if err != nil {
-		st, gap := failStage("6. Kubernetes & Logs", SeverityWarn, "Kubernetes API unreachable: "+err.Error(), time.Since(start),
-			"direct.k8s", "unreachable", "Configure ~/.kube/config or set K8S_SERVER / K8S_TOKEN (or K8S_USER + K8S_PASSWORD) in .env and run 'qxray doctor'.")
+		st, gap := failStage("6. Kubernetes & Logs", StageKindK8s, SeverityWarn, "Kubernetes API unreachable: "+err.Error(), time.Since(start),
+			"direct.k8s", GapUnreachable, "Configure ~/.kube/config or set K8S_SERVER / K8S_TOKEN (or K8S_USER + K8S_PASSWORD) in .env and run 'qxray doctor'.")
 		return st, nil, gap
 	}
 	if snap == nil {
@@ -535,12 +500,13 @@ func (e *Engine) runK8sHealthProbe(ctx context.Context, ns string, filters []str
 		})
 	}
 
+	filtered := len(filters) > 0
 	data := map[string]any{"deployments": deploys, "pods": pods}
-	if len(filters) == 0 && (len(deploys) > 30 || len(pods) > 30) {
+	if !filtered && (len(deploys) > 30 || len(pods) > 30) {
 		var problemDeploys []K8sDeployInfo
 		healthyDeploys := 0
 		for _, d := range deploys {
-			if (d.Desired > 0 && d.Ready == 0) || len(d.MissingEnvs) > 0 || len(d.EnvValues) > 0 {
+			if d.IsProblem(false) {
 				problemDeploys = append(problemDeploys, d)
 			} else {
 				healthyDeploys++
@@ -549,7 +515,7 @@ func (e *Engine) runK8sHealthProbe(ctx context.Context, ns string, filters []str
 		var problemPods []K8sPodInfo
 		healthyPods := 0
 		for _, p := range pods {
-			if p.Phase != "Succeeded" && (!p.Ready || p.Phase != "Running" || p.Restarts > 0 || p.Reason != "" || p.LastTerminated != "") {
+			if p.IsProblem() {
 				problemPods = append(problemPods, p)
 			} else {
 				healthyPods++
@@ -587,6 +553,8 @@ func (e *Engine) runK8sHealthProbe(ctx context.Context, ns string, filters []str
 	}
 	return StageResult{
 		Name:       "6. Kubernetes & Logs",
+		Kind:       StageKindK8s,
+		Filtered:   filtered,
 		Status:     status,
 		Provider:   "direct:k8s",
 		Summary:    summary,

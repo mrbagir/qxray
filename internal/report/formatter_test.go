@@ -227,15 +227,26 @@ func TestRenderTextShowsScannedPodsAndCompactsPreCompactedData(t *testing.T) {
 		t.Fatalf("expected SCANNED PODS block in RenderText, got:\n%s", txt)
 	}
 
-	compacted := compactStageData("6. Kubernetes & Logs", map[string]any{
-		"healthy_pods": 50,
-		"pods": []probe.K8sPodInfo{
-			{Name: "cron-done", Phase: "Succeeded", Ready: false},
-			{Name: "crash-1", Phase: "Running", Ready: false, Reason: "CrashLoopBackOff"},
+	compacted := compactStageData(probe.StageResult{
+		Name: "6. Kubernetes & Logs",
+		Kind: probe.StageKindK8s,
+		Data: map[string]any{
+			"healthy_pods": 50,
+			"pods": []probe.K8sPodInfo{
+				{Name: "cron-done", Phase: "Succeeded", Ready: false},
+				{Name: "crash-1", Phase: "Running", Ready: false, Reason: "CrashLoopBackOff"},
+			},
+			"deployments": []probe.K8sDeployInfo{
+				{Name: "scaled-zero", Desired: 0, Ready: 0},
+				{Name: "down-api", Desired: 1, Ready: 0},
+			},
 		},
 	}, false)
 	if compacted["healthy_pods"] != 51 {
 		t.Fatalf("expected healthy_pods=51 (50 pre-counted + 1 Succeeded), got %v", compacted["healthy_pods"])
+	}
+	if compacted["healthy_deployments"] != 1 {
+		t.Fatalf("expected unfiltered Desired==0 deployment counted healthy, got %v", compacted["healthy_deployments"])
 	}
 	pods, _ := compacted["pods"].([]probe.K8sPodInfo)
 	if len(pods) != 1 || pods[0].Name != "crash-1" {
@@ -296,25 +307,27 @@ func TestRenderAIBundleDedupsTimelineLogsAndSeparatesConnectivityGuidance(t *tes
 	})
 
 	t.Run("unreachable_gap_uses_connectivity_guidance_not_yaml_autofix", func(t *testing.T) {
-		rep := &probe.Report{
-			Mode:          "check",
-			Env:           "staging",
-			ProvidersUsed: []string{"direct:k8s"},
-			Gaps:          []probe.Gap{{Probe: "workspace.orders", Reason: "unreachable", Hint: "db default unreachable: dial timeout"}},
-		}
-		out, err := RenderAIBundle(rep)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var b aiBundle
-		if err := json.Unmarshal([]byte(out), &b); err != nil {
-			t.Fatal(err)
-		}
-		if b.AIGuidance.Action != "check_connectivity_or_env" {
-			t.Fatalf("expected check_connectivity_or_env guidance, got %q", b.AIGuidance.Action)
-		}
-		if strings.Contains(out, "auto_fix_config_and_retry") {
-			t.Fatalf("did not expect YAML auto-fix guidance on connectivity timeout")
+		for _, reason := range []probe.GapReason{probe.GapUnreachable, probe.GapLogFetchError, probe.GapPartialLogFetch} {
+			rep := &probe.Report{
+				Mode:          "check",
+				Env:           "staging",
+				ProvidersUsed: []string{"direct:k8s"},
+				Gaps:          []probe.Gap{{Probe: "k8s.logs", Reason: reason, Hint: "timeout"}},
+			}
+			out, err := RenderAIBundle(rep)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var b aiBundle
+			if err := json.Unmarshal([]byte(out), &b); err != nil {
+				t.Fatal(err)
+			}
+			if b.AIGuidance.Action != "check_connectivity_or_env" {
+				t.Fatalf("reason %q: expected check_connectivity_or_env guidance, got %q", reason, b.AIGuidance.Action)
+			}
+			if strings.Contains(out, "auto_fix_config_and_retry") {
+				t.Fatalf("reason %q: did not expect YAML auto-fix guidance on connectivity timeout", reason)
+			}
 		}
 	})
 }

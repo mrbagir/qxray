@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/mrbagir/qxray/internal/probe"
 )
 
 // maxProviderLogChars is the uniform OOM safety ceiling applied by all log providers.
@@ -23,9 +25,6 @@ var (
 	explicitLevelRe  = regexp.MustCompile(`(?i)(?:"(?:level|lvl|severity|severitytext)"\s*:\s*(?:"([a-z]+)"|(\d+))|(?:^|[\s|])(?:level|lvl|severity)=["']?([a-z]+)["']?(?:[\s|,]|$))`)
 	plainErrLevelRe  = regexp.MustCompile(`(?:^|[\s\[(|])(?:FATAL|PANIC|CRITICAL|ERROR|ERR)(?:[\s\])|:]|$)|(?i)(?:^|[\s\[])(?:panic:|traceback \(most recent call last\):)`)
 	plainWarnLevelRe = regexp.MustCompile(`(?:^|[\s\[(|])(?:WARNING|WARN)(?:[\s\])|:]|$)`)
-	traceIDKVRe      = regexp.MustCompile(`(?i)(?:trace_?id|correlation_?id|request_?id|x-request-id|process_?id)["']?\s*[:=]\s*["']?([A-Za-z0-9_.-]{4,64})`)
-	nestedTraceIDRe  = regexp.MustCompile(`(?i)"trace"\s*:\s*\{\s*"id"\s*:\s*"([A-Za-z0-9_.-]{4,64})"`)
-	ctxValueTraceRe  = regexp.MustCompile(`(?i)WithValue\((?:trace_?id|correlation_?id|request_?id|process_?id)\s*,\s*([A-Za-z0-9_.-]{4,64})\)`)
 )
 
 func stripANSI(s string) string {
@@ -132,34 +131,6 @@ func detectLogLevel(msg string) string {
 	}
 }
 
-// extractTraceID extracts a trace/correlation/request/process ID from JSON (snake_case, camelCase, nested),
-// logfmt, or plain-text log lines without stripping fields.
 func extractTraceID(raw string) string {
-	for _, m := range traceIDKVRe.FindAllStringSubmatch(raw, -1) {
-		if len(m) > 1 {
-			if val := cleanExtractedTraceID(m[1]); val != "" {
-				return val
-			}
-		}
-	}
-	if m := nestedTraceIDRe.FindStringSubmatch(raw); len(m) > 1 {
-		if val := cleanExtractedTraceID(m[1]); val != "" {
-			return val
-		}
-	}
-	if m := ctxValueTraceRe.FindStringSubmatch(raw); len(m) > 1 {
-		if val := cleanExtractedTraceID(m[1]); val != "" {
-			return val
-		}
-	}
-	return ""
-}
-
-func cleanExtractedTraceID(s string) string {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "null", "none", "undefined", "false", "true":
-		return ""
-	default:
-		return strings.TrimSpace(s)
-	}
+	return probe.ExtractTraceID(raw)
 }

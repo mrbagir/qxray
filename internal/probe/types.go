@@ -3,9 +3,13 @@ package probe
 import (
 	"cmp"
 	"context"
+	"errors"
 	"regexp"
 	"time"
 )
+
+// ErrUnreachable marks network, dial, or timeout errors where an infrastructure provider could not be reached.
+var ErrUnreachable = errors.New("provider unreachable")
 
 type Severity string
 
@@ -14,6 +18,63 @@ const (
 	SeverityWarn Severity = "WARN"
 	SeverityOK   Severity = "OK"
 	SeverityInfo Severity = "INFO"
+)
+
+// GapReason identifies why a probe or stage could not be fully verified.
+type GapReason string
+
+const (
+	GapNoProviders        GapReason = "no_providers_configured"
+	GapNoWorkspace        GapReason = "no_workspace_config"
+	GapYAMLValidation     GapReason = "yaml_validation_errors"
+	GapQueryErrors        GapReason = "query_errors"
+	GapUnreachable        GapReason = "unreachable"
+	GapLogFetchError      GapReason = "log_fetch_error"
+	GapPartialLogFetch    GapReason = "partial_log_fetch"
+	GapNoLogsFound        GapReason = "no_logs_found"
+	GapNoMatchingPods     GapReason = "no_matching_pods"
+	GapDefaultEnvFallback GapReason = "default_env_fallback"
+)
+
+// AllGapReasons returns every registered GapReason constant for exhaustiveness verification.
+func AllGapReasons() []GapReason {
+	return []GapReason{
+		GapNoProviders, GapNoWorkspace, GapYAMLValidation, GapQueryErrors,
+		GapUnreachable, GapLogFetchError, GapPartialLogFetch, GapNoLogsFound,
+		GapNoMatchingPods, GapDefaultEnvFallback,
+	}
+}
+
+// GuidanceClass maps a GapReason to its AI/CLI remediation class:
+// "setup" | "config" | "connectivity" | "discovery" | "info".
+func (r GapReason) GuidanceClass() string {
+	switch r {
+	case GapNoProviders:
+		return "setup"
+	case GapYAMLValidation, GapQueryErrors:
+		return "config"
+	case GapUnreachable, GapLogFetchError, GapPartialLogFetch:
+		return "connectivity"
+	case GapNoWorkspace, GapNoLogsFound, GapNoMatchingPods:
+		return "discovery"
+	case GapDefaultEnvFallback:
+		return "info"
+	default:
+		return "discovery"
+	}
+}
+
+// StageKind identifies the semantic category of a StageResult without parsing its display Name.
+type StageKind string
+
+const (
+	StageKindLookupDB    StageKind = "lookup_db"
+	StageKindWorkspaceDB StageKind = "workspace_db"
+	StageKindRabbitMQ    StageKind = "rabbitmq"
+	StageKindRedis       StageKind = "redis"
+	StageKindRundeck     StageKind = "rundeck"
+	StageKindK8s         StageKind = "k8s"
+	StageKindLogs        StageKind = "logs"
 )
 
 // Capabilities reports which infrastructure providers are configured for the active environment.
@@ -53,12 +114,22 @@ type RabbitQueueInfo struct {
 	MessagesUnacked int    `json:"messages_unacked"`
 }
 
+// IsProblem reports whether this queue has zero consumers with ready messages or high unacked backlog.
+func (q RabbitQueueInfo) IsProblem() bool {
+	return (q.Consumers == 0 && q.MessagesReady > 0) || q.MessagesUnacked > 50
+}
+
 type RundeckJobInfo struct {
 	Name            string `json:"name"`
 	Project         string `json:"project"`
 	Scheduled       bool   `json:"scheduled"`
 	ScheduleEnabled bool   `json:"schedule_enabled"`
 	Enabled         bool   `json:"enabled"`
+}
+
+// IsProblem reports whether this scheduled Rundeck job is disabled or paused.
+func (j RundeckJobInfo) IsProblem() bool {
+	return j.Scheduled && (!j.ScheduleEnabled || !j.Enabled)
 }
 
 type RundeckExecInfo struct {
@@ -75,6 +146,12 @@ type K8sDeployInfo struct {
 	EnvValues   map[string]string `json:"env_values,omitempty"`
 }
 
+// IsProblem reports whether this deployment has 0 ready replicas, missing required env vars, or captured env values.
+// When filtered is true, explicitly targeted deployments scaled to Desired == 0 are also flagged.
+func (d K8sDeployInfo) IsProblem(filtered bool) bool {
+	return (d.Desired > 0 && d.Ready == 0) || (filtered && d.Desired == 0) || len(d.MissingEnvs) > 0 || len(d.EnvValues) > 0
+}
+
 type K8sPodInfo struct {
 	Name           string   `json:"name"`
 	Phase          string   `json:"phase"`
@@ -87,6 +164,11 @@ type K8sPodInfo struct {
 	Age            string   `json:"age,omitempty"`
 	GitCommit      string   `json:"git_commit,omitempty"`
 	Containers     []string `json:"-"`
+}
+
+// IsProblem reports whether this pod is unhealthy, restarted, or carries a failure reason.
+func (p K8sPodInfo) IsProblem() bool {
+	return p.Phase != "Succeeded" && (!p.Ready || p.Phase != "Running" || p.Restarts > 0 || p.Reason != "" || p.LastTerminated != "")
 }
 
 type K8sEventInfo struct {
@@ -180,6 +262,8 @@ type TimelineEvent struct {
 
 type StageResult struct {
 	Name       string         `json:"name"`
+	Kind       StageKind      `json:"-"`
+	Filtered   bool           `json:"-"`
 	Status     Severity       `json:"status"`
 	Provider   string         `json:"provider"`
 	Summary    string         `json:"summary"`
@@ -189,9 +273,9 @@ type StageResult struct {
 
 // Gap explicitly tells humans and AI agents what could not be verified and how to complete it.
 type Gap struct {
-	Probe  string `json:"probe"`
-	Reason string `json:"reason"`
-	Hint   string `json:"hint"`
+	Probe  string    `json:"probe"`
+	Reason GapReason `json:"reason"`
+	Hint   string    `json:"hint"`
 }
 
 type QueryResult struct {

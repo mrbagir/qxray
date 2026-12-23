@@ -197,7 +197,7 @@ func RecordReport(configDir, ver, cmd, format, wsFlag, rawTarget string, previou
 	}
 	gaps := make([]GapMetric, len(rep.Gaps))
 	for i, g := range rep.Gaps {
-		gaps[i] = GapMetric{Probe: g.Probe, Reason: g.Reason}
+		gaps[i] = GapMetric{Probe: g.Probe, Reason: string(g.Reason)}
 	}
 	findings := make(map[string]int)
 	for _, f := range rep.Findings {

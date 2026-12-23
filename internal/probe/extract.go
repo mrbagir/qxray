@@ -13,9 +13,14 @@ import (
 	"github.com/mrbagir/qxray/internal/redact"
 )
 
+// HighSignalLogKeywords defines the shared high-signal log tokens used by log selection and AI formatting.
+var HighSignalLogKeywords = []string{"http://", "https://", "payload", "responsecode", "errorcode", "timeout", "panic", "exception"}
+
 var (
 	entityIDExtractRe   = regexp.MustCompile(`(?i)(?:order_?id|task_?id|entity_?id|payment_?id|job_?id)["':\s=]+([A-Za-z0-9_-]{4,32})`)
-	traceIDExtractRe    = regexp.MustCompile(`(?i)(?:trace_?id|correlation_?id|request_?id|x-request-id|process_?id)["':\s=]+([a-zA-Z0-9_.-]{6,64})`)
+	traceIDKVRe         = regexp.MustCompile(`(?i)(?:trace_?id|correlation_?id|request_?id|x-request-id|process_?id)["']?\s*[:=]\s*["']?([A-Za-z0-9_.-]{4,64})`)
+	nestedTraceIDRe     = regexp.MustCompile(`(?i)"trace"\s*:\s*\{\s*"id"\s*:\s*"([A-Za-z0-9_.-]{4,64})"`)
+	ctxValueTraceRe     = regexp.MustCompile(`(?i)WithValue\((?:trace_?id|correlation_?id|request_?id|process_?id)\s*,\s*([A-Za-z0-9_.-]{4,64})\)`)
 	uuidPatternRe       = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	pureDigitsRe        = regexp.MustCompile(`^\d+$`)
 	pureHexHashRe       = regexp.MustCompile(`^[0-9a-f]{7,}$`)
@@ -25,6 +30,38 @@ var (
 	clusterHexRe        = regexp.MustCompile(`(?i)\b[0-9a-f]{16,}\b`)
 	clusterLongNumRe    = regexp.MustCompile(`\b\d{5,}\b`)
 )
+
+// ExtractTraceID extracts a trace/correlation/request/process ID from JSON (snake_case, camelCase, nested),
+// logfmt, or plain-text log lines, rejecting placeholder literals such as null/none/true/false.
+func ExtractTraceID(raw string) string {
+	for _, m := range traceIDKVRe.FindAllStringSubmatch(raw, -1) {
+		if len(m) > 1 {
+			if val := cleanExtractedTraceID(m[1]); val != "" {
+				return val
+			}
+		}
+	}
+	if m := nestedTraceIDRe.FindStringSubmatch(raw); len(m) > 1 {
+		if val := cleanExtractedTraceID(m[1]); val != "" {
+			return val
+		}
+	}
+	if m := ctxValueTraceRe.FindStringSubmatch(raw); len(m) > 1 {
+		if val := cleanExtractedTraceID(m[1]); val != "" {
+			return val
+		}
+	}
+	return ""
+}
+
+func cleanExtractedTraceID(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "null", "none", "undefined", "false", "true":
+		return ""
+	default:
+		return strings.TrimSpace(s)
+	}
+}
 
 // EscapeSQLStr safely escapes string literals for ClickHouse/SQL WHERE clauses.
 func EscapeSQLStr(s string) string {
@@ -421,8 +458,8 @@ func clusterLogs(logs []LogEntry) ([]map[string]any, []string, []string) {
 		if m := entityIDExtractRe.FindStringSubmatch(combined); len(m) > 1 {
 			idSet[m[1]] = struct{}{}
 		}
-		if m := traceIDExtractRe.FindStringSubmatch(combined); len(m) > 1 {
-			traceSet[m[1]] = struct{}{}
+		if tid := ExtractTraceID(combined); tid != "" {
+			traceSet[tid] = struct{}{}
 		}
 	}
 
@@ -473,7 +510,6 @@ func selectRelevantLogs(logs []LogEntry, maxCount int, isRuleMatch func(LogEntry
 	}
 	pick := make([]bool, len(logs))
 	picked := 0
-	hotWords := []string{"responsecode", "errorcode", "http://", "https://", "timeout", "exception", "panic"}
 
 	// Pass 1: prioritize logs matching incident rules so rule-triggered findings always appear in timeline.
 	if isRuleMatch != nil {
@@ -491,7 +527,7 @@ func selectRelevantLogs(logs []LogEntry, maxCount int, isRuleMatch func(LogEntry
 		l := logs[i]
 		lvl := strings.ToUpper(l.Level)
 		lower := strings.ToLower(l.Message)
-		hot := lvl == "ERROR" || lvl == "WARN" || slices.ContainsFunc(hotWords, func(w string) bool { return strings.Contains(lower, w) })
+		hot := lvl == "ERROR" || lvl == "WARN" || slices.ContainsFunc(HighSignalLogKeywords, func(w string) bool { return strings.Contains(lower, w) })
 		if hot {
 			pick[i] = true
 			picked++

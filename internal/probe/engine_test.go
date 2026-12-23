@@ -1194,3 +1194,63 @@ func TestNormalizeEntityInputAndCorrelationGrep(t *testing.T) {
 		}
 	})
 }
+
+func TestTypedContractsAndPartialDBErrors(t *testing.T) {
+	t.Run("gap_reason_guidance_class_exhaustive", func(t *testing.T) {
+		valid := map[string]bool{"setup": true, "config": true, "connectivity": true, "discovery": true, "info": true}
+		for _, r := range AllGapReasons() {
+			cls := r.GuidanceClass()
+			if !valid[cls] {
+				t.Fatalf("unexpected GuidanceClass %q for %q", cls, r)
+			}
+		}
+		if GapLogFetchError.GuidanceClass() != "connectivity" || GapPartialLogFetch.GuidanceClass() != "connectivity" {
+			t.Fatalf("log fetch errors must map to connectivity guidance")
+		}
+	})
+
+	t.Run("partial_db_outage_still_emits_gap_and_warn", func(t *testing.T) {
+		reg, _ := LoadRegistry("", "")
+		reg.Workspaces["orders"] = WorkspaceSpec{
+			Name: "orders",
+			Lookup: []YAMLQuery{
+				{ID: "dup_err", DB: "primary", SQL: "SELECT id, error_message FROM orders WHERE id = $1", Params: []string{"id"}},
+			},
+			Queries: []YAMLQuery{
+				{ID: "ok_query", DB: "primary", SQL: "SELECT id FROM orders WHERE id = $1", Params: []string{"id"}},
+				{ID: "dead_db_query", DB: "analytics", SQL: "SELECT id FROM events WHERE id = $1", Params: []string{"id"}},
+			},
+		}
+		fb := &fakeBackend{
+			env:  "staging",
+			ns:   "staging",
+			caps: Capabilities{DB: true},
+			queryHandler: func(alias, sqlText string, args ...any) (*QueryResult, error) {
+				if alias == "analytics" {
+					return nil, errors.Join(ErrUnreachable, errors.New("dial tcp 10.0.0.5:5432: i/o timeout"))
+				}
+				return &QueryResult{
+					Columns:  []string{"id", "error_message"},
+					Rows:     []map[string]any{{"id": 1, "error_message": "gateway timeout"}, {"id": 2, "error_message": "gateway timeout"}},
+					RowCount: 2,
+					Provider: "direct:postgres:primary",
+				}, nil
+			},
+		}
+		rep := NewEngine(fb, reg).Investigate(context.Background(), "12345", "orders", false, StageFilter{})
+		// Lookup DB findings must be deduplicated just like Workspace DB.
+		lookupErrs := 0
+		for _, f := range rep.Findings {
+			if f.Category == "LOOKUP_DB" && strings.Contains(f.Message, "(2 rows)") {
+				lookupErrs++
+			}
+		}
+		if lookupErrs != 1 {
+			t.Fatalf("expected deduplicated LOOKUP_DB finding with (2 rows), got findings=%+v", rep.Findings)
+		}
+		// Partial outage in Stage 2 (1 alias succeeded, 1 alias unreachable) must emit GapUnreachable!
+		if !slices.ContainsFunc(rep.Gaps, func(g Gap) bool { return g.Probe == "workspace.orders" && g.Reason == GapUnreachable }) {
+			t.Fatalf("expected workspace.orders unreachable gap even when another DB alias returned rows, got gaps=%+v", rep.Gaps)
+		}
+	})
+}

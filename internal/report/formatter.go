@@ -65,7 +65,6 @@ var (
 		"Use 'extends: <preset>' (or a base preset with 'default: true') in ~/.config/qxray/presets/<preset>.yaml when multiple services share base lookup queries.",
 		"Always ask the user for explicit confirmation before creating or modifying ./.qxray.yaml inside a Git repo or global ~/.config/qxray/rules/*.yaml.",
 	}
-	highSignalLogKeywords = []string{"http://", "https://", "payload", "responsecode", "errorcode", "timeout", "panic", "exception"}
 )
 
 func FormatJSON(v any, indent bool) (string, error) {
@@ -162,7 +161,7 @@ func RenderText(rep *probe.Report) string {
 		b.WriteString("\nGAPS (unverified / incomplete):\n")
 		showSchemaTip := false
 		for _, g := range rep.Gaps {
-			if g.Reason == "no_workspace_config" || g.Reason == "query_errors" || g.Reason == "yaml_validation_errors" {
+			if g.Reason == probe.GapNoWorkspace || g.Reason.GuidanceClass() == "config" {
 				showSchemaTip = true
 			}
 			fmt.Fprintf(&b, "  ! %s (%s) -> %s\n", g.Probe, g.Reason, g.Hint)
@@ -187,7 +186,7 @@ func RenderAIBundle(rep *probe.Report) (string, error) {
 	for _, st := range rep.Stages {
 		entry := aiStage{Name: st.Name, Status: st.Status, Provider: st.Provider, Summary: st.Summary}
 		if len(st.Data) > 0 {
-			if compacted := compactStageData(st.Name, st.Data, hasTimeline); len(compacted) > 0 {
+			if compacted := compactStageData(st, hasTimeline); len(compacted) > 0 {
 				entry.Data = compacted
 			}
 		}
@@ -197,15 +196,15 @@ func RenderAIBundle(rep *probe.Report) (string, error) {
 	guidance := aiGuidance{Action: "setup_env_and_doctor", Steps: setupGuidanceSteps}
 	if len(rep.ProvidersUsed) > 0 {
 		hasConfigErr := slices.ContainsFunc(rep.Gaps, func(g probe.Gap) bool {
-			return g.Reason == "yaml_validation_errors" || g.Reason == "query_errors"
+			return g.Reason.GuidanceClass() == "config"
 		})
-		hasUnreachable := slices.ContainsFunc(rep.Gaps, func(g probe.Gap) bool {
-			return g.Reason == "unreachable"
+		hasConnectivityErr := slices.ContainsFunc(rep.Gaps, func(g probe.Gap) bool {
+			return g.Reason.GuidanceClass() == "connectivity"
 		})
 		switch {
 		case hasConfigErr:
 			guidance = aiGuidance{Action: "auto_fix_config_and_retry", Steps: autoFixGuidanceSteps}
-		case hasUnreachable:
+		case hasConnectivityErr:
 			guidance = aiGuidance{Action: "check_connectivity_or_env", Steps: connectivityGuidanceSteps}
 		case len(rep.Gaps) > 0:
 			guidance = aiGuidance{Action: "fill_gaps_and_propose_yaml", Steps: extendGuidanceSteps}
@@ -232,13 +231,14 @@ func RenderAIBundle(rep *probe.Report) (string, error) {
 	}, true)
 }
 
-func compactStageData(stageName string, data map[string]any, omitDuplicateLogs bool) map[string]any {
+func compactStageData(st probe.StageResult, omitDuplicateLogs bool) map[string]any {
+	data := st.Data
 	_, hasHealthyQueues := data["healthy_queues"]
 	if queues, ok := data["queues"].([]probe.RabbitQueueInfo); ok || hasHealthyQueues {
 		var problem []probe.RabbitQueueInfo
 		healthy, _ := data["healthy_queues"].(int)
 		for _, q := range queues {
-			if (q.Consumers == 0 && q.MessagesReady > 0) || q.MessagesUnacked > 50 {
+			if q.IsProblem() {
 				problem = append(problem, q)
 			} else {
 				healthy++
@@ -260,10 +260,10 @@ func compactStageData(stageName string, data map[string]any, omitDuplicateLogs b
 		return out
 	}
 
-	if jobs, ok := data["jobs"].([]probe.RundeckJobInfo); ok && strings.Contains(strings.ToLower(stageName), "rundeck") {
+	if jobs, ok := data["jobs"].([]probe.RundeckJobInfo); ok && (st.Kind == probe.StageKindRundeck || (st.Kind == "" && strings.Contains(strings.ToLower(st.Name), "rundeck"))) {
 		var problemJobs []probe.RundeckJobInfo
 		for _, j := range jobs {
-			if j.Scheduled && (!j.ScheduleEnabled || !j.Enabled) {
+			if j.IsProblem() {
 				problemJobs = append(problemJobs, j)
 			}
 		}
@@ -287,7 +287,7 @@ func compactStageData(stageName string, data map[string]any, omitDuplicateLogs b
 			var keep []probe.K8sDeployInfo
 			healthy, _ := data["healthy_deployments"].(int)
 			for _, d := range deploys {
-				if d.Desired == 0 || d.Ready == 0 || len(d.MissingEnvs) > 0 || len(d.EnvValues) > 0 {
+				if d.IsProblem(st.Filtered) {
 					keep = append(keep, d)
 				} else {
 					healthy++
@@ -305,11 +305,7 @@ func compactStageData(stageName string, data map[string]any, omitDuplicateLogs b
 			var keep []probe.K8sPodInfo
 			healthy, _ := data["healthy_pods"].(int)
 			for _, p := range pods {
-				if p.Phase == "Succeeded" {
-					healthy++
-					continue
-				}
-				if !p.Ready || p.Phase != "Running" || p.Restarts > 0 || p.Reason != "" || p.LastTerminated != "" {
+				if p.IsProblem() {
 					keep = append(keep, p)
 				} else {
 					healthy++
@@ -443,7 +439,7 @@ func isHighSignalLog(l probe.LogEntry) bool {
 		return true
 	}
 	combined := strings.ToLower(l.Message + " " + l.Raw)
-	return slices.ContainsFunc(highSignalLogKeywords, func(kw string) bool { return strings.Contains(combined, kw) })
+	return slices.ContainsFunc(probe.HighSignalLogKeywords, func(kw string) bool { return strings.Contains(combined, kw) })
 }
 
 func compactTimeline(items []probe.TimelineEvent) []probe.TimelineEvent {

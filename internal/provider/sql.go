@@ -152,7 +152,7 @@ func (c *SQLClient) ListDatabases(ctx context.Context, limit int) ([]string, err
 func queryPostgres(ctx context.Context, dsn, displayName, sqlText string, maxRows int, args ...any) (*probe.QueryResult, error) {
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", probe.ErrUnreachable, err)
 	}
 	defer conn.Close(ctx)
 
@@ -228,7 +228,7 @@ func queryMySQL(ctx context.Context, dsn, displayName, sqlText string, maxRows i
 
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", probe.ErrUnreachable, err)
 	}
 	defer tx.Rollback()
 
