@@ -24,6 +24,12 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const (
+	k8sMetadataTimeout       = 6 * time.Second
+	k8sLogReadTimeout        = 12 * time.Second
+	k8sResponseHeaderTimeout = 5 * time.Second
+)
+
 type k8sAccount struct {
 	label    string
 	user     string
@@ -51,6 +57,7 @@ type K8sClient struct {
 	hasClientCert    bool
 	accounts         []k8sAccount
 	http             *http.Client
+	logTimeout       time.Duration
 	consoleTransport *http.Transport
 
 	mu             sync.Mutex
@@ -71,8 +78,9 @@ func newK8sTransport(dialTimeout time.Duration, cert *tls.Certificate) *http.Tra
 		tlsCfg.Certificates = []tls.Certificate{*cert}
 	}
 	return &http.Transport{
-		DialContext:     (&net.Dialer{Timeout: dialTimeout}).DialContext,
-		TLSClientConfig: tlsCfg,
+		DialContext:           (&net.Dialer{Timeout: dialTimeout}).DialContext,
+		ResponseHeaderTimeout: k8sResponseHeaderTimeout,
+		TLSClientConfig:       tlsCfg,
 	}
 }
 
@@ -119,7 +127,8 @@ func NewK8sClient(p config.EnvProfile) *K8sClient {
 		allowKube:        allowKube,
 		hasClientCert:    clientCert != nil,
 		accounts:         accounts,
-		http:             &http.Client{Timeout: 6 * time.Second, Transport: newK8sTransport(2*time.Second, clientCert)},
+		http:             &http.Client{Timeout: k8sMetadataTimeout, Transport: newK8sTransport(2*time.Second, clientCert)},
+		logTimeout:       k8sLogReadTimeout,
 		consoleTransport: newK8sTransport(5*time.Second, nil),
 		token:            token,
 		failedTokens:     make(map[string]bool),
@@ -550,12 +559,31 @@ func (c *K8sClient) tryConsoleAccount(ctx context.Context, path string, acct k8s
 	return nil, false, err
 }
 
+func isK8sLogPath(path string) bool {
+	p, _, _ := strings.Cut(path, "?")
+	return strings.HasSuffix(p, "/log")
+}
+
+func (c *K8sClient) requestTimeout(path string) time.Duration {
+	if isK8sLogPath(path) && c.logTimeout > 0 {
+		return c.logTimeout
+	}
+	if c.http != nil && c.http.Timeout > 0 {
+		return c.http.Timeout
+	}
+	return k8sMetadataTimeout
+}
+
 func (c *K8sClient) doNativeOnce(ctx context.Context, path, tok string) ([]byte, int, error) {
+	client := c.http
+	if isK8sLogPath(path) {
+		client = &http.Client{Timeout: c.requestTimeout(path), Transport: c.http.Transport}
+	}
 	headers := map[string]string{"Accept": "application/json"}
 	if tok != "" {
 		headers["Authorization"] = "Bearer " + tok
 	}
-	raw, status, err := doHTTP(ctx, c.http, http.MethodGet, c.server+path, nil, headers, 8<<20)
+	raw, status, err := doHTTP(ctx, client, http.MethodGet, c.server+path, nil, headers, 8<<20)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -566,7 +594,7 @@ func (c *K8sClient) doNativeOnce(ctx context.Context, path, tok string) ([]byte,
 }
 
 func (c *K8sClient) doConsoleOnce(ctx context.Context, path string, jar http.CookieJar) ([]byte, int, error) {
-	client := c.newConsoleHTTPClient(jar, 6*time.Second)
+	client := c.newConsoleHTTPClient(jar, c.requestTimeout(path))
 	headers := map[string]string{"Accept": "application/json"}
 	raw, status, err := doHTTP(ctx, client, http.MethodGet, c.consoleURL+"/api/kubernetes"+path, nil, headers, 8<<20)
 	if err != nil {

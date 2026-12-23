@@ -757,6 +757,7 @@ func TestK8sActiveSessionTimeoutDoesNotPoisonClientAndSurfacesPodFailure(t *test
 		HyperDXAPIKey: "pat",
 	})
 	ch.K8s.http.Timeout = 100 * time.Millisecond
+	ch.K8s.logTimeout = 100 * time.Millisecond
 
 	targets := []probe.K8sTarget{{Deployment: "fast-api", Container: "app"}, {Deployment: "slow-api", Container: "app"}}
 	_, _, err := ch.FetchTargetedLogs(context.Background(), "staging", targets, "trace-xyz", 60, 2000, false)
@@ -769,4 +770,71 @@ func TestK8sActiveSessionTimeoutDoesNotPoisonClientAndSurfacesPodFailure(t *test
 	if _, depErr := ch.K8s.ListDeployments(context.Background(), "staging", nil, nil); depErr != nil {
 		t.Fatalf("expected active K8s session to remain usable after single pod log timeout, got %v", depErr)
 	}
+}
+
+func TestK8sLogReadTimeoutSeparateFromMetadataAndResponseHeaders(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "none"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/pods/stream-pod/log"):
+			// Send headers immediately, then stream body slower than metadata timeout but within log timeout.
+			w.WriteHeader(http.StatusOK)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			time.Sleep(140 * time.Millisecond)
+			_, _ = w.Write([]byte("2026-12-23T02:29:00Z streamed payload ok\n"))
+		case strings.HasSuffix(r.URL.Path, "/pods/hang-hdr-pod/log"):
+			// Hang before sending headers -> must fail fast at ResponseHeaderTimeout.
+			time.Sleep(250 * time.Millisecond)
+			_, _ = w.Write([]byte("too late\n"))
+		case strings.HasSuffix(r.URL.Path, "/deployments"):
+			time.Sleep(140 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewK8sClient(config.EnvProfile{K8SServer: srv.URL, K8SToken: "tok", K8SNamespace: "staging"})
+	if c.http.Timeout != 6*time.Second || c.logTimeout != 12*time.Second {
+		t.Fatalf("unexpected default timeouts: metadata=%v log=%v", c.http.Timeout, c.logTimeout)
+	}
+	tr := c.http.Transport.(*http.Transport)
+	if tr.ResponseHeaderTimeout != 5*time.Second || c.consoleTransport.ResponseHeaderTimeout != 5*time.Second {
+		t.Fatalf("unexpected ResponseHeaderTimeout: native=%v console=%v", tr.ResponseHeaderTimeout, c.consoleTransport.ResponseHeaderTimeout)
+	}
+
+	c.http.Timeout = 80 * time.Millisecond
+	c.logTimeout = 400 * time.Millisecond
+	tr.ResponseHeaderTimeout = 100 * time.Millisecond
+
+	t.Run("log_streaming_uses_longer_log_timeout", func(t *testing.T) {
+		entries, err := c.FetchPodLogs(context.Background(), "staging", "stream-pod", "", 60, 100, "", false)
+		if err != nil || len(entries) != 1 || !strings.Contains(entries[0].Message, "streamed payload ok") {
+			t.Fatalf("expected streamed log to succeed under logTimeout, got len=%d err=%v", len(entries), err)
+		}
+	})
+
+	t.Run("missing_headers_fail_fast_at_response_header_timeout", func(t *testing.T) {
+		if _, err := c.FetchPodLogs(context.Background(), "staging", "hang-hdr-pod", "", 60, 100, "", false); err == nil {
+			t.Fatal("expected hang before headers to fail fast at ResponseHeaderTimeout")
+		}
+	})
+
+	t.Run("metadata_still_uses_shorter_metadata_timeout", func(t *testing.T) {
+		if _, err := c.ListDeployments(context.Background(), "staging", nil, nil); err == nil {
+			t.Fatal("expected slow metadata call to time out at shorter metadata timeout")
+		}
+	})
+
+	t.Run("log_path_detection_ignores_deployment_named_log", func(t *testing.T) {
+		if !isK8sLogPath("/api/v1/namespaces/ns/pods/p1/log?tailLines=100") {
+			t.Fatal("expected /log endpoint detected")
+		}
+		if isK8sLogPath("/apis/apps/v1/namespaces/ns/deployments/log-processor") {
+			t.Fatal("expected deployment named log-processor not treated as /log")
+		}
+	})
 }
