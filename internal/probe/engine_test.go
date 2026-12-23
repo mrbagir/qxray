@@ -1332,3 +1332,84 @@ func TestTypedContractsAndPartialDBErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestDeclarativeFailWhenAndDetectErrorsOptOut(t *testing.T) {
+	t.Run("validation_rejects_incomplete_or_bad_fail_when", func(t *testing.T) {
+		badCases := []string{
+			"name: ws\nqueries:\n  - id: q1\n    sql: SELECT 1\n    fail_when:\n      - not_in: ['OK']\n",
+			"name: ws\nqueries:\n  - id: q1\n    sql: SELECT 1\n    fail_when:\n      - column: status\n",
+			"name: ws\nqueries:\n  - id: q1\n    sql: SELECT 1\n    fail_when:\n      - column: status\n        in: ['FAIL']\n        severity: INFO\n",
+			"name: ws\nqueries:\n  - id: q1\n    sql: SELECT 1\n    fail_when:\n      - column: status\n        regex: '['\n",
+		}
+		for _, raw := range badCases {
+			if _, err := ParseAndValidateWorkspace([]byte(raw)); err == nil {
+				t.Fatalf("expected validation error for:\n%s", raw)
+			}
+		}
+	})
+
+	t.Run("fail_when_bypasses_heuristics_and_supports_warn_and_opt_out", func(t *testing.T) {
+		raw := `
+name: billing
+queries:
+  - id: payment_state
+    sql: "SELECT id, status_code, status_text, error_message FROM payments WHERE id = $1"
+    params: ["id"]
+    fail_when:
+      - column: status_code
+        in: ["PENDING"]
+        severity: WARN
+        message_column: status_text
+      - column: status_code
+        not_in: ["00", "OK", "PENDING"]
+        severity: CRIT
+        message_column: status_text
+  - id: audit_history
+    sql: "SELECT id, error_message FROM audit WHERE id = $1"
+    params: ["id"]
+    detect_errors: false
+`
+		spec, err := ParseAndValidateWorkspace([]byte(raw))
+		if err != nil {
+			t.Fatalf("valid fail_when YAML rejected: %v", err)
+		}
+		reg, _ := LoadRegistry("", "")
+		reg.Workspaces["billing"] = *spec
+		fb := &fakeBackend{
+			env:  "staging",
+			ns:   "staging",
+			caps: Capabilities{DB: true},
+			queryHandler: func(_, sqlText string, _ ...any) (*QueryResult, error) {
+				if strings.Contains(sqlText, "audit") {
+					return &QueryResult{
+						Rows:     []map[string]any{{"id": 1, "error_message": "old historical failure"}},
+						RowCount: 1,
+						Provider: "direct:postgres:default",
+					}, nil
+				}
+				return &QueryResult{
+					Rows: []map[string]any{
+						// Even though error_message is non-empty, status_code=00 passes fail_when -> NO finding!
+						{"id": 1, "status_code": "00", "status_text": "approved", "error_message": "legacy warning"},
+						// PENDING matches WARN rule
+						{"id": 2, "status_code": "PENDING", "status_text": "awaiting bank", "error_message": ""},
+						// 99 matches not_in CRIT rule
+						{"id": 3, "status_code": "99", "status_text": "declined", "error_message": ""},
+					},
+					RowCount: 3,
+					Provider: "direct:postgres:default",
+				}, nil
+			},
+		}
+		rep := NewEngine(fb, reg).Investigate(context.Background(), "1001", "billing", false, StageFilter{})
+		if len(rep.Findings) != 2 {
+			t.Fatalf("expected exactly 2 findings (1 WARN + 1 CRIT, 0 from audit_history or status_code=00), got %+v", rep.Findings)
+		}
+		if rep.Findings[0].Severity != SeverityWarn || !strings.Contains(rep.Findings[0].Message, "status_code=PENDING (awaiting bank)") {
+			t.Fatalf("unexpected WARN finding: %+v", rep.Findings[0])
+		}
+		if rep.Findings[1].Severity != SeverityCrit || !strings.Contains(rep.Findings[1].Message, "status_code=99 (declined)") {
+			t.Fatalf("unexpected CRIT finding: %+v", rep.Findings[1])
+		}
+	})
+}

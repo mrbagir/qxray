@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mrbagir/qxray/internal/probe"
 	"github.com/mrbagir/qxray/internal/redact"
@@ -83,7 +84,9 @@ func FormatJSON(v any, indent bool) (string, error) {
 	return string(redact.JSON(b)), nil
 }
 
-// SaveHistory persists a JSON snapshot into <configDir>/history/<runID>.json.
+const maxHistorySnapshots = 200
+
+// SaveHistory persists a JSON snapshot into <configDir>/history/<runID>.json and keeps the latest 200 snapshots.
 func SaveHistory(configDir, runID string, rep any) (string, error) {
 	if configDir == "" || runID == "" {
 		return "", nil
@@ -100,7 +103,31 @@ func SaveHistory(configDir, runID string, rep any) (string, error) {
 	if err := os.WriteFile(target, []byte(out), 0o600); err != nil {
 		return "", err
 	}
+	pruneHistory(dir, maxHistorySnapshots)
 	return target, nil
+}
+
+func pruneHistory(dir string, keep int) {
+	if keep <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	var snaps []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+			snaps = append(snaps, e.Name())
+		}
+	}
+	if len(snaps) <= keep {
+		return
+	}
+	slices.Sort(snaps)
+	for _, name := range snaps[:len(snaps)-keep] {
+		_ = os.Remove(filepath.Join(dir, name))
+	}
 }
 
 // RenderText formats a Report into a concise terminal summary.
@@ -355,6 +382,9 @@ func compactStageData(st probe.StageResult, omitDuplicateLogs bool) map[string]a
 		return out
 	}
 
+	if st.Kind == probe.StageKindLookupDB || st.Kind == probe.StageKindWorkspaceDB {
+		return compactDBStageData(data)
+	}
 	return data
 }
 
@@ -362,10 +392,89 @@ const (
 	aiLogTotalBudget   = 12000
 	aiLogMinPerEntry   = 300
 	aiLogMaxPerEntry   = 4000
+	aiDBTotalBudget    = 24000
+	aiDBMinPerQuery    = 2000
+	aiDBMaxCellChars   = 2000
 	textLogTotalBudget = 8000
 	textLogMinPerEntry = 240
 	textLogMaxPerEntry = 2000
 )
+
+func compactDBStageData(data map[string]any) map[string]any {
+	keys := slices.Sorted(maps.Keys(data))
+	var queryKeys []string
+	out := make(map[string]any, len(data))
+	for _, k := range keys {
+		if _, ok := data[k].([]map[string]any); ok {
+			queryKeys = append(queryKeys, k)
+		} else {
+			out[k] = data[k]
+		}
+	}
+	if len(queryKeys) == 0 {
+		return data
+	}
+
+	sanitized := make([][]map[string]any, len(queryKeys))
+	rowSizes := make([][]int, len(queryKeys))
+	queryTotals := make([]int, len(queryKeys))
+	for i, k := range queryKeys {
+		rows := data[k].([]map[string]any)
+		sanitized[i] = make([]map[string]any, len(rows))
+		rowSizes[i] = make([]int, len(rows))
+		for rIdx, row := range rows {
+			clean := compactDBRow(row)
+			sanitized[i][rIdx] = clean
+			b, _ := json.Marshal(clean)
+			rowSizes[i][rIdx] = len(b)
+			queryTotals[i] += len(b)
+		}
+	}
+
+	budgets := waterFillBudgets(queryTotals, aiDBTotalBudget, aiDBMinPerQuery, aiDBTotalBudget)
+	for i, k := range queryKeys {
+		rows := sanitized[i]
+		budget := budgets[i]
+		kept := make([]map[string]any, 0, len(rows))
+		used := 0
+		for rIdx, row := range rows {
+			sz := rowSizes[i][rIdx]
+			if len(kept) > 0 && used+sz > budget {
+				break
+			}
+			kept = append(kept, row)
+			used += sz
+		}
+		out[k] = kept
+		if len(kept) < len(rows) {
+			out[k+"_meta"] = map[string]any{
+				"total_rows": len(rows),
+				"shown_rows": len(kept),
+				"truncated":  true,
+			}
+		}
+	}
+	return out
+}
+
+func compactDBRow(row map[string]any) map[string]any {
+	out := make(map[string]any, len(row))
+	for k, v := range row {
+		switch x := v.(type) {
+		case string:
+			out[k] = truncateText(x, aiDBMaxCellChars)
+		case map[string]any, []any:
+			if b, err := json.Marshal(x); err == nil && len(b) > aiDBMaxCellChars {
+				out[k] = truncateText(string(b), aiDBMaxCellChars)
+				continue
+			}
+			out[k] = x
+		default:
+			out[k] = v
+		}
+	}
+	return out
+}
 
 // waterFillBudgets allocates totalBudget across entries so short lines only consume
 // their actual length and unused characters flow to longer lines, clamped to [minPer, maxPer].
@@ -402,7 +511,17 @@ func truncateText(s string, maxChars int) string {
 	if maxChars <= 0 || len(s) <= maxChars {
 		return s
 	}
-	return s[:maxChars] + "..."
+	if utf8.RuneCountInString(s) <= maxChars {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if n == maxChars {
+			return s[:i] + "..."
+		}
+		n++
+	}
+	return s
 }
 
 func compactMatchedLogs(items []probe.LogEntry) []probe.LogEntry {

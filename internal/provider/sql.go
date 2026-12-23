@@ -10,10 +10,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mrbagir/qxray/internal/config"
 	"github.com/mrbagir/qxray/internal/probe"
 	"github.com/mrbagir/qxray/internal/redact"
@@ -28,12 +30,103 @@ var (
 	pgxEncodeArgRe = regexp.MustCompile(`failed to encode args\[(\d+)\]:`)
 )
 
-// SQLClient executes strictly read-only queries against PostgreSQL (pgx) or MySQL/MariaDB (go-sql-driver/mysql).
+// SQLClient executes strictly read-only queries against PostgreSQL (pgxpool) or MySQL/MariaDB (go-sql-driver/mysql),
+// reusing concurrent-safe per-DSN connection pools across queries within a single CLI run.
 type SQLClient struct {
-	profile config.EnvProfile
+	profile  config.EnvProfile
+	mu       sync.Mutex
+	pgPools  map[string]*pgxpool.Pool
+	mysqlDBs map[string]*sql.DB
 }
 
-func NewSQLClient(p config.EnvProfile) *SQLClient { return &SQLClient{profile: p} }
+func NewSQLClient(p config.EnvProfile) *SQLClient {
+	return &SQLClient{
+		profile:  p,
+		pgPools:  make(map[string]*pgxpool.Pool),
+		mysqlDBs: make(map[string]*sql.DB),
+	}
+}
+
+// Close releases all cached PostgreSQL and MySQL pools opened during this run.
+func (c *SQLClient) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	pg := c.pgPools
+	my := c.mysqlDBs
+	c.pgPools = make(map[string]*pgxpool.Pool)
+	c.mysqlDBs = make(map[string]*sql.DB)
+	c.mu.Unlock()
+	for _, p := range pg {
+		p.Close()
+	}
+	for _, d := range my {
+		_ = d.Close()
+	}
+}
+
+func (c *SQLClient) getPostgresPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
+	c.mu.Lock()
+	if p, ok := c.pgPools[dsn]; ok {
+		c.mu.Unlock()
+		return p, nil
+	}
+	c.mu.Unlock()
+
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	cfg.MaxConns = 2
+	cfg.MinConns = 0
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", probe.ErrUnreachable, err)
+	}
+
+	c.mu.Lock()
+	if existing, ok := c.pgPools[dsn]; ok {
+		c.mu.Unlock()
+		pool.Close()
+		return existing, nil
+	}
+	if c.pgPools == nil {
+		c.pgPools = make(map[string]*pgxpool.Pool)
+	}
+	c.pgPools[dsn] = pool
+	c.mu.Unlock()
+	return pool, nil
+}
+
+func (c *SQLClient) getMySQLDB(dsn string) (*sql.DB, error) {
+	c.mu.Lock()
+	if db, ok := c.mysqlDBs[dsn]; ok {
+		c.mu.Unlock()
+		return db, nil
+	}
+	c.mu.Unlock()
+
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(2)
+	db.SetMaxIdleConns(2)
+
+	c.mu.Lock()
+	if existing, ok := c.mysqlDBs[dsn]; ok {
+		c.mu.Unlock()
+		_ = db.Close()
+		return existing, nil
+	}
+	if c.mysqlDBs == nil {
+		c.mysqlDBs = make(map[string]*sql.DB)
+	}
+	c.mysqlDBs[dsn] = db
+	c.mu.Unlock()
+	return db, nil
+}
 
 func (c *SQLClient) Configured() bool { return c.profile.DBConfigured() }
 
@@ -92,9 +185,9 @@ func (c *SQLClient) QueryWithLimit(ctx context.Context, dbAlias, sqlText string,
 	}
 
 	if driver == "mysql" {
-		return queryMySQL(ctx, dsn, displayName, sqlText, maxRows, args...)
+		return c.queryMySQL(ctx, dsn, displayName, sqlText, maxRows, args...)
 	}
-	return queryPostgres(ctx, dsn, displayName, sqlText, maxRows, args...)
+	return c.queryPostgres(ctx, dsn, displayName, sqlText, maxRows, args...)
 }
 
 // ListTables returns up to limit non-system table names for read-only discovery (`qxray discover`).
@@ -149,12 +242,11 @@ func (c *SQLClient) ListDatabases(ctx context.Context, limit int) ([]string, err
 	return dbs, nil
 }
 
-func queryPostgres(ctx context.Context, dsn, displayName, sqlText string, maxRows int, args ...any) (*probe.QueryResult, error) {
-	conn, err := pgx.Connect(ctx, dsn)
+func (c *SQLClient) queryPostgres(ctx context.Context, dsn, displayName, sqlText string, maxRows int, args ...any) (*probe.QueryResult, error) {
+	pool, err := c.getPostgresPool(ctx, dsn)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", probe.ErrUnreachable, err)
+		return nil, err
 	}
-	defer conn.Close(ctx)
 
 	execArgs := slices.Clone(args)
 	var (
@@ -163,15 +255,15 @@ func queryPostgres(ctx context.Context, dsn, displayName, sqlText string, maxRow
 		qErr error
 	)
 	for attempt := 0; attempt <= len(execArgs); attempt++ {
-		tx, qErr = conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+		tx, qErr = pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 		if qErr != nil {
-			return nil, qErr
+			return nil, fmt.Errorf("%w: %w", probe.ErrUnreachable, qErr)
 		}
 		rows, qErr = tx.Query(ctx, sqlText, execArgs...)
 		if qErr == nil {
 			break
 		}
-		_ = tx.Rollback(ctx)
+		rollbackPgTx(tx)
 		if nextArgs, ok := coercePostgresArgOnEncodeErr(qErr, execArgs); ok {
 			execArgs = nextArgs
 			continue
@@ -181,7 +273,7 @@ func queryPostgres(ctx context.Context, dsn, displayName, sqlText string, maxRow
 	if qErr != nil {
 		return nil, qErr
 	}
-	defer tx.Rollback(ctx)
+	defer rollbackPgTx(tx)
 	defer rows.Close()
 
 	descs := rows.FieldDescriptions()
@@ -219,12 +311,17 @@ func queryPostgres(ctx context.Context, dsn, displayName, sqlText string, maxRow
 	}, nil
 }
 
-func queryMySQL(ctx context.Context, dsn, displayName, sqlText string, maxRows int, args ...any) (*probe.QueryResult, error) {
-	db, err := sql.Open("mysql", dsn)
+func rollbackPgTx(tx pgx.Tx) {
+	rbCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = tx.Rollback(rbCtx)
+}
+
+func (c *SQLClient) queryMySQL(ctx context.Context, dsn, displayName, sqlText string, maxRows int, args ...any) (*probe.QueryResult, error) {
+	db, err := c.getMySQLDB(dsn)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
 
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {

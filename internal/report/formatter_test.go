@@ -2,6 +2,8 @@ package report
 
 import (
 	"encoding/json"
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -328,6 +330,79 @@ func TestRenderAIBundleDedupsTimelineLogsAndSeparatesConnectivityGuidance(t *tes
 			if strings.Contains(out, "auto_fix_config_and_retry") {
 				t.Fatalf("reason %q: did not expect YAML auto-fix guidance on connectivity timeout", reason)
 			}
+		}
+	})
+}
+
+func TestBoundedDBEvidenceAndHistoryRotation(t *testing.T) {
+	t.Run("db_stage_data_bounded_in_ai_bundle", func(t *testing.T) {
+		rows := make([]map[string]any, 40)
+		for i := range rows {
+			rows[i] = map[string]any{
+				"id":      i + 1,
+				"payload": strings.Repeat("x", 4000),
+			}
+		}
+		rep := &probe.Report{
+			Mode:          "check",
+			Env:           "staging",
+			ProvidersUsed: []string{"direct:postgres"},
+			Stages: []probe.StageResult{{
+				Name:     "2. Workspace DB (orders)",
+				Kind:     probe.StageKindWorkspaceDB,
+				Status:   probe.SeverityOK,
+				Provider: "direct:postgres:default",
+				Data:     map[string]any{"big_query": rows},
+			}},
+		}
+		out, err := RenderAIBundle(rep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out) > 40000 {
+			t.Fatalf("expected AI bundle bounded below 40KB, got %d bytes", len(out))
+		}
+		if !strings.Contains(out, `"big_query_meta"`) || !strings.Contains(out, `"truncated": true`) {
+			t.Fatalf("expected big_query_meta truncation metadata in AI bundle")
+		}
+	})
+
+	t.Run("save_history_rotates_to_200_latest_snapshots_only", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		histDir := cfgDir + "/history"
+		if err := os.MkdirAll(histDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(histDir+"/events.jsonl", []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 205 {
+			name := fmt.Sprintf("20261201-%06d-run.json", i)
+			if err := os.WriteFile(histDir+"/"+name, []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := SaveHistory(cfgDir, "20261223-999999-latest", map[string]string{"ok": "1"}); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := os.ReadDir(histDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jsonCount, hasEvents := 0, false
+		for _, e := range entries {
+			if e.Name() == "events.jsonl" {
+				hasEvents = true
+			}
+			if strings.HasSuffix(e.Name(), ".json") {
+				jsonCount++
+			}
+		}
+		if jsonCount != maxHistorySnapshots || !hasEvents {
+			t.Fatalf("expected %d .json snapshots and events.jsonl intact, got jsonCount=%d hasEvents=%v", maxHistorySnapshots, jsonCount, hasEvents)
+		}
+		if _, err := os.Stat(histDir + "/20261201-000000-run.json"); !os.IsNotExist(err) {
+			t.Fatal("expected oldest snapshot pruned")
 		}
 	})
 }

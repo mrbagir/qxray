@@ -50,6 +50,13 @@ queries:
       ORDER BY created_at DESC
       LIMIT 10
     params: ["id"]
+    # Optional deterministic failure rules (bypasses built-in heuristic detection when set; set detect_errors: false to opt out):
+    # detect_errors: true
+    # fail_when:
+    #   - column: status
+    #     not_in: ["00", "200", "OK", "SUCCESS"] # or `in: ["FAILED", "TIMEOUT"]` or `regex: "^[1-9]"`
+    #     severity: CRIT                         # CRIT (default) | WARN
+    #     message_column: error_code             # optional companion column appended to finding message
 
 # Optional curated queries executed during `qxray recent -w <workspace>` (skipped when --app or --grep is set).
 recent_queries:

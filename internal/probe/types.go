@@ -359,14 +359,26 @@ type WorkspaceMatch struct {
 	Apps        []string `yaml:"apps,omitempty" json:"apps,omitempty"`
 }
 
+type FailWhenRule struct {
+	Column        string         `yaml:"column" json:"column"`
+	In            []string       `yaml:"in,omitempty" json:"in,omitempty"`
+	NotIn         []string       `yaml:"not_in,omitempty" json:"not_in,omitempty"`
+	Regex         string         `yaml:"regex,omitempty" json:"regex,omitempty"`
+	Severity      Severity       `yaml:"severity,omitempty" json:"severity,omitempty"`
+	MessageColumn string         `yaml:"message_column,omitempty" json:"message_column,omitempty"`
+	compiledRe    *regexp.Regexp `yaml:"-" json:"-"`
+}
+
 type YAMLQuery struct {
-	ID          string            `yaml:"id" json:"id"`
-	DB          string            `yaml:"db,omitempty" json:"db,omitempty"`
-	SQL         string            `yaml:"sql" json:"sql"`
-	Params      []string          `yaml:"params,omitempty" json:"params,omitempty"`
-	When        string            `yaml:"when,omitempty" json:"when,omitempty"`
-	Extract     map[string]string `yaml:"extract,omitempty" json:"extract,omitempty"`
-	Description string            `yaml:"description,omitempty" json:"description,omitempty"`
+	ID           string            `yaml:"id" json:"id"`
+	DB           string            `yaml:"db,omitempty" json:"db,omitempty"`
+	SQL          string            `yaml:"sql" json:"sql"`
+	Params       []string          `yaml:"params,omitempty" json:"params,omitempty"`
+	When         string            `yaml:"when,omitempty" json:"when,omitempty"`
+	Extract      map[string]string `yaml:"extract,omitempty" json:"extract,omitempty"`
+	Description  string            `yaml:"description,omitempty" json:"description,omitempty"`
+	DetectErrors *bool             `yaml:"detect_errors,omitempty" json:"detect_errors,omitempty"`
+	FailWhen     []FailWhenRule    `yaml:"fail_when,omitempty" json:"fail_when,omitempty"`
 }
 
 // WorkspaceK8sConfig configures Kubernetes/OpenShift deployments and containers per environment.

@@ -29,6 +29,7 @@ func runDiscover(args []string) error {
 	}
 	envName := resolveEnvFlag(cfg, cf.env)
 	chain := provider.NewChain(cfg.Profile(envName))
+	defer chain.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 

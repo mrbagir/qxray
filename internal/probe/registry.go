@@ -426,12 +426,35 @@ func ParseAndValidateWorkspace(raw []byte) (*WorkspaceSpec, error) {
 }
 
 func validateYAMLQueries(kind string, queries []YAMLQuery) error {
-	for _, q := range queries {
+	for i := range queries {
+		q := &queries[i]
 		if strings.TrimSpace(q.ID) == "" {
 			return fmt.Errorf("%s 'id' is required", kind)
 		}
 		if err := ValidateReadOnlySQL(q.SQL); err != nil {
 			return fmt.Errorf("%s %q failed read-only SQL check: %w", kind, q.ID, err)
+		}
+		for j := range q.FailWhen {
+			r := &q.FailWhen[j]
+			if strings.TrimSpace(r.Column) == "" {
+				return fmt.Errorf("%s %q fail_when[%d] requires 'column'", kind, q.ID, j)
+			}
+			if len(r.In) == 0 && len(r.NotIn) == 0 && strings.TrimSpace(r.Regex) == "" {
+				return fmt.Errorf("%s %q fail_when[%d] requires at least one of 'in', 'not_in', or 'regex'", kind, q.ID, j)
+			}
+			if sev := strings.ToUpper(strings.TrimSpace(string(r.Severity))); sev != "" {
+				if sev != string(SeverityCrit) && sev != string(SeverityWarn) {
+					return fmt.Errorf("%s %q fail_when[%d] has invalid severity %q (expected CRIT or WARN)", kind, q.ID, j, r.Severity)
+				}
+				r.Severity = Severity(sev)
+			}
+			if strings.TrimSpace(r.Regex) != "" {
+				re, err := regexp.Compile(r.Regex)
+				if err != nil {
+					return fmt.Errorf("%s %q fail_when[%d] has invalid regex: %w", kind, q.ID, j, err)
+				}
+				r.compiledRe = re
+			}
 		}
 	}
 	return nil

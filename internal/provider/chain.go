@@ -61,6 +61,13 @@ func NewChain(p config.EnvProfile) *Chain {
 	}
 }
 
+// Close releases pooled provider resources (such as per-run SQL connection pools).
+func (c *Chain) Close() {
+	if c != nil && c.SQL != nil {
+		c.SQL.Close()
+	}
+}
+
 func (c *Chain) EnvName() string   { return c.Profile.Name }
 func (c *Chain) Namespace() string { return c.K8s.Namespace() }
 

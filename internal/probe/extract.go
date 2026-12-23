@@ -306,6 +306,56 @@ func parseInt64OrStr(s string) any {
 	return trimmed
 }
 
+// evaluateQueryRowFailure applies opt-out (detect_errors: false), declarative fail_when rules
+// (bypassing heuristics when defined), or the built-in heuristic extractRowError fallback.
+func evaluateQueryRowFailure(q YAMLQuery, row map[string]any) (Severity, string) {
+	if q.DetectErrors != nil && !*q.DetectErrors {
+		return "", ""
+	}
+	if len(q.FailWhen) > 0 {
+		for _, r := range q.FailWhen {
+			val := nonNilStr(row[r.Column])
+			if val == "" {
+				continue
+			}
+			matched := false
+			if len(r.In) > 0 && slices.ContainsFunc(r.In, func(v string) bool { return strings.EqualFold(val, strings.TrimSpace(v)) }) {
+				matched = true
+			}
+			if !matched && len(r.NotIn) > 0 && !slices.ContainsFunc(r.NotIn, func(v string) bool { return strings.EqualFold(val, strings.TrimSpace(v)) }) {
+				matched = true
+			}
+			if !matched && strings.TrimSpace(r.Regex) != "" {
+				re := r.compiledRe
+				if re == nil {
+					re, _ = regexp.Compile(r.Regex)
+				}
+				if re != nil && re.MatchString(val) {
+					matched = true
+				}
+			}
+			if matched {
+				sev := Severity(strings.ToUpper(strings.TrimSpace(string(r.Severity))))
+				if sev != SeverityWarn {
+					sev = SeverityCrit
+				}
+				msg := fmt.Sprintf("%s=%s", r.Column, val)
+				if r.MessageColumn != "" {
+					if desc := nonNilStr(row[r.MessageColumn]); desc != "" {
+						msg += " (" + desc + ")"
+					}
+				}
+				return sev, msg
+			}
+		}
+		return "", ""
+	}
+	if errMsg := extractRowError(row); errMsg != "" {
+		return SeverityCrit, errMsg
+	}
+	return "", ""
+}
+
 func extractRowError(row map[string]any) string {
 	// Tier 1: flat error columns
 	for _, k := range []string{"error_message", "err_msg", "status_message", "error"} {

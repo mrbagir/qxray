@@ -114,23 +114,28 @@ func (e *Engine) executeQuerySet(ctx context.Context, opts querySetOpts, queries
 					})
 				}
 			}
-			var errOrder []string
-			errCounts := make(map[string]int)
+			type errKey struct {
+				sev Severity
+				msg string
+			}
+			var errOrder []errKey
+			errCounts := make(map[errKey]int)
 			for _, row := range res.Rows {
-				if errMsg := extractRowError(row); errMsg != "" {
-					if errCounts[errMsg] == 0 {
-						errOrder = append(errOrder, errMsg)
+				if sev, errMsg := evaluateQueryRowFailure(q, row); errMsg != "" {
+					k := errKey{sev: sev, msg: errMsg}
+					if errCounts[k] == 0 {
+						errOrder = append(errOrder, k)
 					}
-					errCounts[errMsg]++
+					errCounts[k]++
 				}
 			}
-			for _, errMsg := range errOrder {
-				msg := fmt.Sprintf("%s.%s: %s", opts.wsName, q.ID, errMsg)
-				if n := errCounts[errMsg]; n > 1 {
+			for _, k := range errOrder {
+				msg := fmt.Sprintf("%s.%s: %s", opts.wsName, q.ID, k.msg)
+				if n := errCounts[k]; n > 1 {
 					msg += fmt.Sprintf(" (%d rows)", n)
 				}
 				findings = append(findings, Finding{
-					Severity: SeverityCrit,
+					Severity: k.sev,
 					Category: opts.findingCategory,
 					Message:  msg,
 				})

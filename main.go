@@ -136,6 +136,7 @@ func runProbeCmd(cmd string, cf commonFlags, timeout time.Duration, rawTarget st
 	if err != nil {
 		return err
 	}
+	defer chain.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
@@ -292,6 +293,7 @@ func runDoctor(args []string) error {
 
 	envName := resolveEnvFlag(cfg, cf.env)
 	chain := provider.NewChain(cfg.Profile(envName))
+	defer chain.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -360,6 +362,7 @@ func runDoctorAll(cfg *config.Config, format, localWS, localWSErr string) error 
 	for i, envName := range envs {
 		g.Go(func() error {
 			chain := provider.NewChain(cfg.Profile(envName))
+			defer chain.Close()
 			start := time.Now()
 			checks := chain.Doctor(ctx)
 			results[i] = doctorEnvResult{
