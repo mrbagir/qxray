@@ -84,10 +84,7 @@ func firstNonEmpty(vals ...string) string {
 }
 
 func truncateStr(s string, max int) string {
-	if len(s) <= max {
-		return s
-	}
-	return s[:max] + "..."
+	return truncateUTF8(s, max)
 }
 
 func matchesAnySubstr(target string, filters []string) bool {

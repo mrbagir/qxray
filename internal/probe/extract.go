@@ -21,6 +21,7 @@ var (
 	traceIDKVRe         = regexp.MustCompile(`(?i)(?:trace_?id|correlation_?id|request_?id|x-request-id|process_?id)["']?\s*[:=]\s*["']?([A-Za-z0-9_.-]{4,64})`)
 	nestedTraceIDRe     = regexp.MustCompile(`(?i)"trace"\s*:\s*\{\s*"id"\s*:\s*"([A-Za-z0-9_.-]{4,64})"`)
 	ctxValueTraceRe     = regexp.MustCompile(`(?i)WithValue\((?:trace_?id|correlation_?id|request_?id|process_?id)\s*,\s*([A-Za-z0-9_.-]{4,64})\)`)
+	wildcardAndSplitRe  = regexp.MustCompile(`\.\*|\.\+`)
 	uuidPatternRe       = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	pureDigitsRe        = regexp.MustCompile(`^\d+$`)
 	pureHexHashRe       = regexp.MustCompile(`^[0-9a-f]{7,}$`)
@@ -106,20 +107,58 @@ func CompileGrepMatcher(raw string) func(string) bool {
 	}
 }
 
-// BuildSQLGrepClause builds a ClickHouse/SQL ILIKE predicate supporting | and \| alternation.
+// LogFilter represents a parsed --grep or trace filter normalized into OR branches of AND terms.
+// Example: "Inquiry.*PLN|Timeout" -> Branches: [["Inquiry", "PLN"], ["Timeout"]].
+type LogFilter struct {
+	Raw      string
+	Branches [][]string
+}
+
+// ParseLogFilter parses a grep/trace query into canonical OR-of-AND branches shared by all log providers.
+func ParseLogFilter(raw string) LogFilter {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return LogFilter{}
+	}
+	orTerms := SplitGrepTerms(s)
+	branches := make([][]string, 0, len(orTerms))
+	for _, t := range orTerms {
+		var andParts []string
+		for _, p := range wildcardAndSplitRe.Split(t, -1) {
+			if p = strings.TrimSpace(p); p != "" {
+				andParts = append(andParts, p)
+			}
+		}
+		if len(andParts) == 0 {
+			andParts = []string{t}
+		}
+		branches = append(branches, andParts)
+	}
+	return LogFilter{Raw: s, Branches: branches}
+}
+
+// BuildSQLGrepClause builds a ClickHouse/SQL ILIKE predicate supporting |, \|, .*, and .+ operators.
 func BuildSQLGrepClause(raw string) string {
-	terms := SplitGrepTerms(raw)
-	if len(terms) == 0 {
+	f := ParseLogFilter(raw)
+	if len(f.Branches) == 0 {
 		return ""
 	}
-	if len(terms) == 1 {
-		return fmt.Sprintf("log ILIKE '%%%s%%'", EscapeSQLStr(terms[0]))
+	branchClauses := make([]string, 0, len(f.Branches))
+	for _, andParts := range f.Branches {
+		if len(andParts) == 1 {
+			branchClauses = append(branchClauses, fmt.Sprintf("log ILIKE '%%%s%%'", EscapeSQLStr(andParts[0])))
+			continue
+		}
+		ands := make([]string, len(andParts))
+		for i, p := range andParts {
+			ands[i] = fmt.Sprintf("log ILIKE '%%%s%%'", EscapeSQLStr(p))
+		}
+		branchClauses = append(branchClauses, "("+strings.Join(ands, " AND ")+")")
 	}
-	parts := make([]string, len(terms))
-	for i, t := range terms {
-		parts[i] = fmt.Sprintf("log ILIKE '%%%s%%'", EscapeSQLStr(t))
+	if len(branchClauses) == 1 {
+		return branchClauses[0]
 	}
-	return "(" + strings.Join(parts, " OR ") + ")"
+	return "(" + strings.Join(branchClauses, " OR ") + ")"
 }
 
 func normalizeEntityInput(raw string) string {

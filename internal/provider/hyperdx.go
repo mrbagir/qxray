@@ -168,7 +168,7 @@ FORMAT JSON`, table, minutes, buildHyperDXWhere(ns, textQuery, apps, errorsOnly)
 			Message:   truncateStr(msg, maxProviderLogChars),
 		})
 	}
-	return out, nil
+	return normalizeLogEntries(out), nil
 }
 
 type hyperdxSource struct {
@@ -331,5 +331,5 @@ func (c *HyperDXClient) queryHyperDX(ctx context.Context, ns, textQuery string, 
 			Message:   truncateStr(rawLog, maxProviderLogChars),
 		})
 	}
-	return out, nil
+	return normalizeLogEntries(out), nil
 }

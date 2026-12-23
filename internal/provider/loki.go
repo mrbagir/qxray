@@ -143,11 +143,11 @@ func (c *LokiClient) queryRange(ctx context.Context, logQL string, minutes, limi
 				Message:   truncateStr(rawLine, maxProviderLogChars),
 			})
 			if len(out) >= limit {
-				return out, nil
+				return normalizeLogEntries(out), nil
 			}
 		}
 	}
-	return out, nil
+	return normalizeLogEntries(out), nil
 }
 
 func buildLokiSelector(ns string, apps []string) string {
@@ -173,16 +173,19 @@ func buildLokiSelector(ns string, apps []string) string {
 }
 
 func buildLokiLineFilter(textQuery string) string {
-	qTrim := strings.TrimSpace(textQuery)
-	if qTrim == "" {
+	f := probe.ParseLogFilter(textQuery)
+	if len(f.Branches) == 0 {
 		return ` |~ "(?i)(error|fatal|panic|warn)"`
 	}
-	terms := probe.SplitGrepTerms(qTrim)
-	escaped := make([]string, len(terms))
-	for i, t := range terms {
-		escaped[i] = regexp.QuoteMeta(t)
+	branches := make([]string, 0, len(f.Branches))
+	for _, andParts := range f.Branches {
+		escaped := make([]string, len(andParts))
+		for i, p := range andParts {
+			escaped[i] = regexp.QuoteMeta(p)
+		}
+		branches = append(branches, strings.Join(escaped, ".*"))
 	}
-	return fmt.Sprintf(` |~ "(?i)(%s)"`, escapeLogQLString(strings.Join(escaped, "|")))
+	return fmt.Sprintf(` |~ "(?i)(%s)"`, escapeLogQLString(strings.Join(branches, "|")))
 }
 
 func escapeLogQLString(s string) string {

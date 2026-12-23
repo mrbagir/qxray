@@ -977,4 +977,35 @@ func TestK8sWorkspaceLogsRoundRobinSortPreviousAndPartialFailures(t *testing.T) 
 			t.Fatal("expected token not poisoned on non-auth /log timeout")
 		}
 	})
+
+	t.Run("targeted_logs_zero_match_falls_back_to_aggregator", func(t *testing.T) {
+		k8sSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/namespaces/staging/pods" {
+				_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"pay-api-1"},"status":{"phase":"Running","containerStatuses":[{"name":"app","ready":true}]}}]}`))
+				return
+			}
+			_, _ = w.Write([]byte("2026-12-23T01:00:00Z routine health check\n"))
+		}))
+		defer k8sSrv.Close()
+
+		lokiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"status":"success","data":{"result":[{"stream":{"app":"pay-api","level":"error"},"values":[["1700000002000000000","second newer error"],["1700000001000000000","first older error"]]}]}}`))
+		}))
+		defer lokiSrv.Close()
+
+		chain := NewChain(config.EnvProfile{
+			Name:         "staging",
+			K8SServer:    k8sSrv.URL,
+			K8SToken:     "tok",
+			K8SNamespace: "staging",
+			LokiURL:      lokiSrv.URL,
+		})
+		entries, prov, err := chain.FetchTargetedLogs(context.Background(), "staging", []probe.K8sTarget{{Deployment: "pay-api"}}, "4f8fe084", 60, 100, false)
+		if err != nil || prov != "loki:logs" {
+			t.Fatalf("expected fallback to loki:logs on K8s 0-match, got prov=%q err=%v", prov, err)
+		}
+		if len(entries) != 2 || !strings.Contains(entries[0].Message, "first older") || !strings.Contains(entries[1].Message, "second newer") {
+			t.Fatalf("expected Loki entries normalized ASC, got %+v", entries)
+		}
+	})
 }

@@ -254,35 +254,25 @@ func (c *KibanaClient) searchIndex(ctx context.Context, index, textQuery string,
 			Message:   truncateStr(firstNonEmpty(rawRedacted, redact.Text(fmt.Sprint(src["message"]))), maxProviderLogChars),
 		})
 	}
-	return out, result.Shards.Total, nil
+	return normalizeLogEntries(out), result.Shards.Total, nil
 }
 
-var esWildcardSplitRe = regexp.MustCompile(`\.\*|\.\+`)
-
 func buildESQueryString(qTrim string) string {
-	terms := probe.SplitGrepTerms(qTrim)
-	if len(terms) == 0 {
+	f := probe.ParseLogFilter(qTrim)
+	if len(f.Branches) == 0 {
 		return quoteESQuery(qTrim)
 	}
-	clauses := make([]string, 0, len(terms))
-	for _, t := range terms {
-		if esWildcardSplitRe.MatchString(t) {
-			var parts []string
-			for _, p := range esWildcardSplitRe.Split(t, -1) {
-				if p = strings.TrimSpace(p); p != "" {
-					parts = append(parts, quoteESQuery(p))
-				}
-			}
-			if len(parts) > 1 {
-				clauses = append(clauses, "("+strings.Join(parts, " AND ")+")")
-				continue
-			}
-			if len(parts) == 1 {
-				clauses = append(clauses, parts[0])
-				continue
-			}
+	clauses := make([]string, 0, len(f.Branches))
+	for _, andParts := range f.Branches {
+		if len(andParts) == 1 {
+			clauses = append(clauses, quoteESQuery(andParts[0]))
+			continue
 		}
-		clauses = append(clauses, quoteESQuery(t))
+		quoted := make([]string, len(andParts))
+		for i, p := range andParts {
+			quoted[i] = quoteESQuery(p)
+		}
+		clauses = append(clauses, "("+strings.Join(quoted, " AND ")+")")
 	}
 	return strings.Join(clauses, " OR ")
 }

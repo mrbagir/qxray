@@ -1294,4 +1294,41 @@ func TestTypedContractsAndPartialDBErrors(t *testing.T) {
 			t.Fatalf("expected partial_log_fetch gap, got gaps=%+v", rep.Gaps)
 		}
 	})
+
+	t.Run("trace_and_recent_use_workspace_k8s_targets_consistently", func(t *testing.T) {
+		reg, _ := LoadRegistry("", "")
+		reg.Workspaces["payments"] = WorkspaceSpec{
+			Name: "payments",
+			K8s:  WorkspaceK8sConfig{Deployments: []string{"pay-api"}},
+		}
+		fbTrace := &fakeBackend{
+			env:  "staging",
+			ns:   "staging",
+			caps: Capabilities{K8s: true, Logs: true},
+			logs: []LogEntry{{Timestamp: "2026-12-23T02:00:00Z", App: "pay-api", Pod: "pay-api-1", Level: "INFO", Message: "trc-ws-1 ok"}},
+		}
+		_ = NewEngine(fbTrace, reg).Trace(context.Background(), "trc-ws-1", "payments", "", 60)
+		if fbTrace.targetedCalls != 1 || fbTrace.broadCalls != 0 {
+			t.Fatalf("expected Trace with -w workspace targets to use FetchTargetedLogs, targeted=%d broad=%d", fbTrace.targetedCalls, fbTrace.broadCalls)
+		}
+
+		fbRecent := &fakeBackend{
+			env:  "staging",
+			ns:   "staging",
+			caps: Capabilities{K8s: true, Logs: true},
+			logs: []LogEntry{{Timestamp: "2026-12-23T02:00:00Z", App: "pay-api", Pod: "pay-api-1", Level: "INFO", Message: "routine"}},
+		}
+		repRecent := NewEngine(fbRecent, reg).Recent(context.Background(), 30, "payments", "", "", 100, false)
+		if len(repRecent.Stages) == 0 || repRecent.Stages[0].Data["recent_sample"] == nil {
+			t.Fatalf("expected Recent with -w workspace targets to include recent_sample, got %+v", repRecent.Stages)
+		}
+	})
+
+	t.Run("parse_log_filter_and_sql_grep_clause_parity", func(t *testing.T) {
+		got := BuildSQLGrepClause(`Inquiry.*Payment|Timeout.+504`)
+		want := `((log ILIKE '%Inquiry%' AND log ILIKE '%Payment%') OR (log ILIKE '%Timeout%' AND log ILIKE '%504%'))`
+		if got != want {
+			t.Fatalf("BuildSQLGrepClause = %q, want %q", got, want)
+		}
+	})
 }

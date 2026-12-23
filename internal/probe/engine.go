@@ -180,7 +180,7 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint, appFilter st
 		prov string
 		err  error
 	)
-	if len(explicitApps) > 0 {
+	if len(targets) > 0 {
 		logs, prov, err = e.backend.FetchTargetedLogs(ctx, targetNS, targets, traceID, lastMinutes, 2000, false)
 	} else {
 		logs, prov, err = e.backend.BroadLogSearch(ctx, targetNS, traceID, targetApps, lastMinutes, 80)
@@ -225,10 +225,10 @@ func (e *Engine) Trace(ctx context.Context, traceID, workspaceHint, appFilter st
 			gap = &Gap{Probe: "log.trace", Reason: GapPartialLogFetch, Hint: partialTraceErr.Error()}
 		} else if len(logs) == 0 {
 			status = SeverityWarn
-			if len(explicitApps) > 0 && caps.K8s {
+			if len(targets) > 0 && caps.K8s {
 				pods, noPods := e.inspectTargetPods(ctx, targetNS, targets)
 				if noPods {
-					gap = e.noMatchingPodsGap("log.trace", targetNS, explicitApps)
+					gap = e.noMatchingPodsGap("log.trace", targetNS, targetDeploymentNames(targets))
 				} else {
 					hint := fmt.Sprintf("No logs matched %q in the last %d minutes (%s).", traceID, lastMinutes, widenWindowAdvice(lastMinutes))
 					if len(pods) > 0 {
@@ -426,12 +426,12 @@ func (e *Engine) Recent(ctx context.Context, lastMinutes int, workspaceHint, app
 				hint := fmt.Sprintf("No logs matched grep=%q in the last %dm via %s (%s, add -p/--previous, or check another log provider).", grepStr, lastMinutes, prov, widenWindowAdvice(lastMinutes))
 				gap = &Gap{Probe: "recent.logs", Reason: GapNoLogsFound, Hint: hint}
 			}
-		} else if len(logs) == 0 && caps.K8s && len(explicitApps) > 0 {
+		} else if len(logs) == 0 && caps.K8s && len(targets) > 0 {
 			if _, noPods := e.inspectTargetPods(gctx, targetNS, targets); noPods {
 				st = SeverityWarn
-				gap = e.noMatchingPodsGap("recent.logs", targetNS, explicitApps)
+				gap = e.noMatchingPodsGap("recent.logs", targetNS, targetDeploymentNames(targets))
 			}
-		} else if appName != "" && len(logs) > 0 {
+		} else if len(targets) > 0 && len(logs) > 0 {
 			stageData["recent_sample"] = logs[max(0, len(logs)-5):]
 		}
 		summaryText := fmt.Sprintf("%d error/warn (of %d total) in %d cluster(s) over the last %dm", len(matched), len(logs), len(clusters), lastMinutes)

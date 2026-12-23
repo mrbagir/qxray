@@ -465,7 +465,7 @@ func (c *K8sClient) FetchWorkspaceLogs(ctx context.Context, ns string, targets [
 		})
 	}
 	_ = g.Wait()
-	sortLogEntriesAsc(all)
+	all = normalizeLogEntries(all)
 	if okPods == 0 && lastErr != nil {
 		return nil, lastErr
 	}
@@ -550,39 +550,6 @@ func selectPodsRoundRobin(pods []probe.K8sPodInfo, targets []probe.K8sTarget, ca
 		}
 	}
 	return selected
-}
-
-func sortLogEntriesAsc(entries []probe.LogEntry) {
-	if len(entries) < 2 {
-		return
-	}
-	slices.SortStableFunc(entries, func(a, b probe.LogEntry) int {
-		ta, okA := parseLogTimestamp(a.Timestamp)
-		tb, okB := parseLogTimestamp(b.Timestamp)
-		if okA && okB {
-			if ta.Before(tb) {
-				return -1
-			}
-			if ta.After(tb) {
-				return 1
-			}
-			return 0
-		}
-		return cmp.Compare(a.Timestamp, b.Timestamp)
-	})
-}
-
-func parseLogTimestamp(ts string) (time.Time, bool) {
-	s := strings.TrimSpace(ts)
-	if s == "" {
-		return time.Time{}, false
-	}
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05.999999999", "2006-01-02 15:04:05"} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t, true
-		}
-	}
-	return time.Time{}, false
 }
 
 func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container string, sinceSeconds, tailLines int, grep string, previous bool) ([]probe.LogEntry, error) {
@@ -735,7 +702,7 @@ func (c *K8sClient) FetchPodLogs(ctx context.Context, ns, podName, container str
 			Message:   truncateStr(redacted, maxProviderLogChars),
 		})
 	}
-	return entries, nil
+	return normalizeLogEntries(entries), nil
 }
 
 func isStackTraceLine(body string) bool {

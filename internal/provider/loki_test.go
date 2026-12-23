@@ -56,4 +56,8 @@ func TestLokiClientPingAndQuery(t *testing.T) {
 	if len(entries) != 1 || entries[0].App != "order-api" || entries[0].TraceID != "trc-loki-1" {
 		t.Fatalf("unexpected Loki entries: %+v", entries)
 	}
+
+	if got := buildLokiLineFilter(`Inquiry.*Payment|Timeout.+504`); got != ` |~ "(?i)(Inquiry.*Payment|Timeout.*504)"` {
+		t.Fatalf("unexpected Loki wildcard filter: %q", got)
+	}
 }

@@ -157,29 +157,47 @@ func (c *Chain) CheckK8s(ctx context.Context, ns string, nameFilters []string, r
 }
 
 // FetchTargetedLogs prioritizes live Kubernetes pod logs for workspace/app-specific searches,
-// falling back to configured broad log aggregators if K8s is unavailable.
+// falling back to configured external log aggregators if K8s fails OR returns 0 matches for a non-empty grep/trace query.
 func (c *Chain) FetchTargetedLogs(ctx context.Context, ns string, targets []probe.K8sTarget, grep string, minutes, tailPerPod int, previous bool) ([]probe.LogEntry, string, error) {
-	var k8sErr error
-	if c.K8s.Configured() && len(targets) > 0 {
-		entries, err := c.K8s.FetchWorkspaceLogs(ctx, ns, targets, minutes, tailPerPod, grep, previous)
-		var partial *probe.PartialLogError
-		if err == nil || errors.As(err, &partial) {
-			c.recordUsed("direct:k8s-logs")
-			return entries, "direct:k8s-logs", err
-		}
-		k8sErr = err
-	}
 	apps := make([]string, 0, len(targets))
 	for _, t := range targets {
 		if t.Deployment != "" {
 			apps = append(apps, t.Deployment)
 		}
 	}
+
+	var k8sErr error
+	if c.K8s.Configured() && len(targets) > 0 {
+		entries, err := c.K8s.FetchWorkspaceLogs(ctx, ns, targets, minutes, tailPerPod, grep, previous)
+		var partial *probe.PartialLogError
+		if err == nil {
+			c.recordUsed("direct:k8s-logs")
+			if len(entries) > 0 || strings.TrimSpace(grep) == "" || !c.hasExternalLogProvider() {
+				return entries, "direct:k8s-logs", nil
+			}
+			// K8s returned 0 matches for a search term (e.g. rotated/restarted pod); check historical aggregators if deadline allows.
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) >= 3*time.Second {
+				if aggEntries, aggProv, aggErr := c.broadLogSearch(ctx, ns, grep, apps, minutes, 100, false); aggErr == nil && len(aggEntries) > 0 {
+					return aggEntries, aggProv, nil
+				}
+			}
+			return entries, "direct:k8s-logs", nil
+		}
+		if errors.As(err, &partial) {
+			c.recordUsed("direct:k8s-logs")
+			return entries, "direct:k8s-logs", err
+		}
+		k8sErr = err
+	}
 	entries, prov, err := c.broadLogSearch(ctx, ns, grep, apps, minutes, 100, k8sErr == nil)
 	if err == nil && len(entries) == 0 && k8sErr != nil {
 		return nil, "", k8sErr
 	}
 	return entries, prov, err
+}
+
+func (c *Chain) hasExternalLogProvider() bool {
+	return c.Loki.Configured() || c.HyperDX.Configured() || c.Kibana.Configured()
 }
 
 // BroadLogSearch queries configured log aggregators (Loki, HyperDX/ClickHouse, Kibana/Elasticsearch,
@@ -266,7 +284,7 @@ func (c *Chain) broadLogSearch(ctx context.Context, ns, textQuery string, apps [
 			if len(emptyTried) > 0 && len(apps) == 0 {
 				continue
 			}
-			if entries, prov, ok := c.fallbackK8sBroadLogs(ctx, ns, apps, textQuery, minutes); ok {
+			if entries, prov, ok := c.fallbackK8sBroadLogs(ctx, ns, apps, textQuery, minutes, limit); ok {
 				if len(entries) > 0 || (len(tried) == 0 && len(emptyTried) == 0) {
 					return entries, prov, nil
 				}
@@ -290,19 +308,34 @@ func (c *Chain) broadLogSearch(ctx context.Context, ns, textQuery string, apps [
 	return nil, "", fmt.Errorf("no log provider configured (set LOKI_URL, KIBANA_URL, ELASTIC_URL, HYPERDX_URL+HYPERDX_API_KEY, or Kubernetes access)")
 }
 
-func (c *Chain) fallbackK8sBroadLogs(ctx context.Context, ns string, apps []string, textQuery string, minutes int) ([]probe.LogEntry, string, bool) {
+func (c *Chain) fallbackK8sBroadLogs(ctx context.Context, ns string, apps []string, textQuery string, minutes, limit int) ([]probe.LogEntry, string, bool) {
+	tail := min(max(limit, 100), 1000)
 	if len(apps) == 0 {
 		pods, err := c.K8s.ListPods(ctx, ns, nil)
 		if err != nil || len(pods) == 0 {
 			return nil, "", false
 		}
-		var all []probe.LogEntry
-		for _, p := range pods[:min(len(pods), 5)] {
-			ctr := pickAppContainer("", p.Containers)
-			if entries, lErr := c.K8s.FetchPodLogs(ctx, ns, p.Name, ctr, minutes*60, 100, textQuery, false); lErr == nil {
-				all = append(all, entries...)
-			}
+		pods = selectPodsRoundRobin(pods, nil, 5)
+		if len(pods) == 0 {
+			return nil, "", false
 		}
+		var mu sync.Mutex
+		var all []probe.LogEntry
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(4)
+		for _, p := range pods {
+			g.Go(func() error {
+				ctr := pickAppContainer("", p.Containers)
+				if entries, lErr := c.K8s.FetchPodLogs(gctx, ns, p.Name, ctr, minutes*60, tail, textQuery, false); lErr == nil {
+					mu.Lock()
+					all = append(all, entries...)
+					mu.Unlock()
+				}
+				return nil
+			})
+		}
+		_ = g.Wait()
+		all = normalizeLogEntries(all)
 		c.recordUsed("direct:k8s-logs")
 		return all, "direct:k8s-logs", true
 	}
@@ -310,8 +343,9 @@ func (c *Chain) fallbackK8sBroadLogs(ctx context.Context, ns string, apps []stri
 	for i, a := range apps {
 		targets[i] = probe.K8sTarget{Deployment: a}
 	}
-	entries, err := c.K8s.FetchWorkspaceLogs(ctx, ns, targets, minutes, 100, textQuery, false)
-	if err != nil {
+	entries, err := c.K8s.FetchWorkspaceLogs(ctx, ns, targets, minutes, tail, textQuery, false)
+	var partial *probe.PartialLogError
+	if err != nil && !errors.As(err, &partial) {
 		return nil, "", false
 	}
 	c.recordUsed("direct:k8s-logs")
